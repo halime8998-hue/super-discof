@@ -1,0 +1,2647 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <!--
+  ============================================================
+  إعداد قاعدة البيانات (Supabase) - شغّل هذا الكود مرة واحدة فقط
+  الصق كل ما بين السطرين في: Supabase > SQL Editor > Run
+  قبل التشغيل: غيّر البريد في سطر insert into public.owners إلى إيميل المالك
+  ============================================================
+
+create table if not exists public.owners (
+  email text primary key
+);
+alter table public.owners enable row level security;
+
+insert into public.owners (email) values ('owner@example.com') on conflict do nothing;
+
+create or replace function public.is_owner()
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select exists (
+    select 1 from public.owners o
+    where lower(o.email) = lower(coalesce(auth.jwt() ->> 'email', ''))
+  );
+$$;
+
+create table if not exists public.shoes (
+  id bigint generated always as identity primary key,
+  name text not null,
+  category text not null check (category in ('men', 'women', 'sport', 'kids')),
+  price numeric(10, 2) not null check (price > 0),
+  stock integer not null default 0 check (stock >= 0),
+  sizes text[] not null default '{}',
+  description text not null default '',
+  images text[] not null default '{}',
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.orders (
+  id bigint generated always as identity primary key,
+  customer_name text not null,
+  customer_phone text not null,
+  customer_address text not null,
+  notes text not null default '',
+  items jsonb not null,
+  total numeric(10, 2) not null,
+  status text not null default 'new' check (status in ('new', 'shipping', 'delivered', 'cancelled')),
+  created_at timestamptz not null default now()
+);
+
+alter table public.shoes enable row level security;
+alter table public.orders enable row level security;
+
+create policy "shoes_public_read" on public.shoes for select to anon, authenticated using (true);
+create policy "shoes_owner_insert" on public.shoes for insert to authenticated with check (public.is_owner());
+create policy "shoes_owner_update" on public.shoes for update to authenticated using (public.is_owner()) with check (public.is_owner());
+create policy "shoes_owner_delete" on public.shoes for delete to authenticated using (public.is_owner());
+create policy "orders_owner_read" on public.orders for select to authenticated using (public.is_owner());
+
+insert into storage.buckets (id, name, public) values ('shoe-images', 'shoe-images', true) on conflict (id) do nothing;
+create policy "shoe_images_owner_upload" on storage.objects for insert to authenticated with check (bucket_id = 'shoe-images' and public.is_owner());
+create policy "shoe_images_owner_delete" on storage.objects for delete to authenticated using (bucket_id = 'shoe-images' and public.is_owner());
+
+create or replace function public.place_order(p_name text, p_phone text, p_address text, p_notes text, p_items jsonb)
+returns bigint
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_item jsonb;
+  v_shoe public.shoes%rowtype;
+  v_qty int;
+  v_total numeric := 0;
+  v_snapshot jsonb := '[]'::jsonb;
+  v_order_id bigint;
+begin
+  if length(trim(coalesce(p_name, ''))) < 2 or length(trim(coalesce(p_phone, ''))) < 9 or length(trim(coalesce(p_address, ''))) < 5 then
+    raise exception 'بيانات التوصيل غير مكتملة';
+  end if;
+  if p_items is null or jsonb_typeof(p_items) <> 'array' or jsonb_array_length(p_items) = 0 then
+    raise exception 'السلة فارغة';
+  end if;
+
+  for v_item in select value from jsonb_array_elements(p_items) loop
+    v_qty := greatest(1, (v_item->>'qty')::int);
+    select * into v_shoe from public.shoes where id = (v_item->>'shoe_id')::bigint for update;
+    if not found then
+      raise exception 'أحد المنتجات لم يعد متوفراً';
+    end if;
+    if v_shoe.stock < v_qty then
+      raise exception 'الكمية المطلوبة من % غير متوفرة', v_shoe.name;
+    end if;
+    update public.shoes set stock = stock - v_qty where id = v_shoe.id;
+    v_total := v_total + v_shoe.price * v_qty;
+    v_snapshot := v_snapshot || jsonb_build_object(
+      'shoe_id', v_shoe.id, 'name', v_shoe.name, 'size', coalesce(v_item->>'size', ''),
+      'qty', v_qty, 'price', v_shoe.price
+    );
+  end loop;
+
+  insert into public.orders (customer_name, customer_phone, customer_address, notes, items, total, status)
+  values (trim(p_name), trim(p_phone), trim(p_address), trim(coalesce(p_notes, '')), v_snapshot, v_total, 'new')
+  returning id into v_order_id;
+
+  return v_order_id;
+end;
+$$;
+
+create or replace function public.set_order_status(p_order_id bigint, p_status text)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_old text;
+  v_items jsonb;
+  v_item jsonb;
+begin
+  if not public.is_owner() then
+    raise exception 'غير مصرح';
+  end if;
+  if p_status not in ('new', 'shipping', 'delivered', 'cancelled') then
+    raise exception 'حالة غير صحيحة';
+  end if;
+
+  select status, items into v_old, v_items from public.orders where id = p_order_id for update;
+  if not found then
+    raise exception 'الطلب غير موجود';
+  end if;
+
+  if v_old <> 'cancelled' and p_status = 'cancelled' then
+    for v_item in select value from jsonb_array_elements(v_items) loop
+      update public.shoes set stock = stock + (v_item->>'qty')::int where id = (v_item->>'shoe_id')::bigint;
+    end loop;
+  elsif v_old = 'cancelled' and p_status <> 'cancelled' then
+    for v_item in select value from jsonb_array_elements(v_items) loop
+      update public.shoes set stock = greatest(0, stock - (v_item->>'qty')::int) where id = (v_item->>'shoe_id')::bigint;
+    end loop;
+  end if;
+
+  update public.orders set status = p_status where id = p_order_id;
+end;
+$$;
+
+revoke all on function public.place_order(text, text, text, text, jsonb) from public;
+grant execute on function public.place_order(text, text, text, text, jsonb) to anon, authenticated;
+revoke all on function public.set_order_status(bigint, text) from public;
+grant execute on function public.set_order_status(bigint, text) to authenticated;
+
+alter publication supabase_realtime add table public.shoes;
+alter publication supabase_realtime add table public.orders;
+
+insert into public.shoes (name, category, price, stock, sizes, description, images) values
+('حذاء أوكسفورد جلد كلاسيكي', 'men', 350, 10, array['40','41','42','43','44'], 'حذاء جلد أسود بتصميم كلاسيكي مناسب للمناسبات الرسمية.', array['https://images.pexels.com/photos/4161710/pexels-photo-4161710.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940']),
+('لوفر جلد أسود أنيق', 'men', 280, 12, array['40','41','42','43','44'], 'لوفر جلد ناعم بنعل مريح للاستخدام اليومي.', array['https://images.pexels.com/photos/10259873/pexels-photo-10259873.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940']),
+('حذاء رجالي جلد متعدد الأنماط', 'men', 320, 8, array['41','42','43','44','45'], 'حذاء جلد عملي يناسب الشغل والمناسبات.', array['https://images.pexels.com/photos/19166246/pexels-photo-19166246.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940']),
+('كعب ستيلتو أسود كلاسيكي', 'women', 220, 9, array['36','37','38','39','40'], 'كعب ستيلتو أنيق يناسب السهرات والمناسبات.', array['https://images.pexels.com/photos/27204295/pexels-photo-27204295.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940']),
+('حذاء كعب عالٍ أنيق', 'women', 200, 14, array['36','37','38','39','40'], 'كعب عالٍ بتصميم رشيق وخامة ناعمة.', array['https://images.pexels.com/photos/27204280/pexels-photo-27204280.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940']),
+('بوت كعب جلد كاميل', 'women', 380, 6, array['37','38','39','40'], 'بوت جلد بكعب متوسط لإطلالة شتوية أنيقة.', array['https://images.pexels.com/photos/27274318/pexels-photo-27274318.png?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940']),
+('حذاء جري خفيف الوزن', 'sport', 260, 15, array['39','40','41','42','43','44'], 'حذاء جري خفيف بنعل مرن يمتص الصدمات.', array['https://images.pexels.com/photos/2404959/pexels-photo-2404959.png?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940']),
+('سنيكرز أبيض بلمسات زرقاء', 'sport', 240, 11, array['39','40','41','42','43','44'], 'سنيكرز عصري بخامة مريحة للمشي والاستخدام اليومي.', array['https://images.pexels.com/photos/24702077/pexels-photo-24702077.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940']),
+('حذاء رياضي بتصميم SUPER', 'sport', 300, 7, array['40','41','42','43','44','45'], 'حذاء رياضي بتصميم جريء وتهوية جيدة.', array['https://images.pexels.com/photos/29342147/pexels-photo-29342147.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940']),
+('سنيكرز أطفال بخطوط ملونة', 'kids', 150, 20, array['28','29','30','31','32','33','34','35'], 'سنيكرز مريح للأطفال بخطوط ملونة مرحة.', array['https://images.pexels.com/photos/26775749/pexels-photo-26775749.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940']),
+('حذاء أطفال رياضي أزرق', 'kids', 130, 18, array['28','29','30','31','32','33','34'], 'حذاء رياضي خفيف للأطفال بلون أزرق مميز.', array['https://images.pexels.com/photos/19869760/pexels-photo-19869760.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940']),
+('سنيكرز أطفال أزرق عصري', 'kids', 140, 16, array['28','29','30','31','32','33','34','35'], 'سنيكرز عصري للأطفال بتصميم عملي ومريح.', array['https://images.pexels.com/photos/19869759/pexels-photo-19869759.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940']);
+
+  ============================================================
+  نهاية إعداد قاعدة البيانات
+  ============================================================
+  -->
+
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>خطوة ستايل | متجر الأحذية</title>
+  <meta name="description" content="متجر خطوة ستايل لبيع الأحذية الرجالية والنسائية والرياضية وأحذية الأطفال بأسعار مناسبة.">
+  <style>
+    :root {
+      --black: #0b0b0b;
+      --dark: #1a1a1a;
+      --gray: #6b6b6b;
+      --light: #f4f4f4;
+      --white: #ffffff;
+      --red: #e11d2e;
+      --red-dark: #b91522;
+      --border: #e7e7e7;
+      --radius: 16px;
+      --shadow: 0 12px 30px rgba(0, 0, 0, 0.10);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html {
+      scroll-behavior: smooth;
+      scroll-padding-top: 84px;
+    }
+    body {
+      font-family: system-ui, -apple-system, "Segoe UI", Tahoma, Arial, sans-serif;
+      background: var(--white);
+      color: var(--black);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+    body.no-scroll { overflow: hidden; }
+    #storeView, #adminView, main, section { max-width: 100%; overflow-x: clip; }
+    img { max-width: 100%; display: block; }
+    button, input, textarea, select { font: inherit; }
+    button { cursor: pointer; border: none; background: none; color: inherit; }
+    a { color: inherit; text-decoration: none; }
+    .hidden { display: none !important; }
+    .container { width: min(1200px, 100% - 28px); margin-inline: auto; }
+
+    /* ===== Header ===== */
+    .header {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: var(--black);
+      color: var(--white);
+      box-shadow: 0 2px 14px rgba(0, 0, 0, 0.25);
+    }
+    .header-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 66px;
+      gap: 12px;
+    }
+    .logo {
+      display: flex; align-items: center; gap: 8px;
+      font-weight: 900; font-size: 1.05rem;
+      min-width: 0; white-space: nowrap;
+      user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+    }
+    [data-seller-entry] { cursor: pointer; }
+    .logo-mark {
+      width: 36px; height: 36px; border-radius: 11px;
+      background: var(--red);
+      display: grid; place-items: center;
+      font-weight: 900; font-size: 1.1rem;
+      flex-shrink: 0;
+    }
+    .nav {
+      display: none;
+      position: absolute;
+      top: 100%;
+      inset-inline: 0;
+      background: var(--black);
+      flex-direction: column;
+      padding: 8px 16px 16px;
+      border-top: 1px solid #222;
+    }
+    .nav.open { display: flex; }
+    .nav a {
+      padding: 12px 0;
+      font-weight: 700;
+      opacity: 0.9;
+      border-bottom: 1px solid #1f1f1f;
+    }
+    .nav a:last-child { border-bottom: none; }
+    .nav a:hover { color: var(--red); }
+    .header-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+    .menu-btn {
+      width: 44px; height: 44px; border-radius: 12px;
+      display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 5px;
+      background: #1f1f1f;
+    }
+    .menu-btn span { width: 20px; height: 2px; background: var(--white); border-radius: 2px; }
+
+    .cart-btn {
+      position: relative;
+      display: flex; align-items: center; gap: 8px;
+      background: var(--white);
+      color: var(--black);
+      padding: 9px 16px;
+      border-radius: 999px;
+      font-weight: 800;
+      transition: transform 0.2s, background 0.2s;
+    }
+    .cart-btn:hover { background: #ececec; transform: translateY(-1px); }
+    .cart-badge {
+      position: absolute;
+      top: -7px;
+      inset-inline-end: -7px;
+      min-width: 24px; height: 24px;
+      padding: 0 6px;
+      border-radius: 999px;
+      background: var(--red);
+      color: var(--white);
+      font-size: 0.78rem;
+      font-weight: 900;
+      display: grid; place-items: center;
+      border: 2px solid var(--black);
+    }
+    .cart-badge.bump { animation: bump 0.4s ease; }
+    @keyframes bump {
+      0% { transform: scale(1); }
+      40% { transform: scale(1.35); }
+      100% { transform: scale(1); }
+    }
+
+    /* ===== Buttons ===== */
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+      padding: 14px 26px;
+      border-radius: 12px;
+      font-weight: 800;
+      transition: transform 0.2s, background 0.2s, color 0.2s;
+      text-align: center;
+    }
+    .btn:hover { transform: translateY(-2px); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; transform: none; }
+    .btn-primary { background: var(--red); color: var(--white); }
+    .btn-primary:hover { background: var(--red-dark); }
+    .btn-black { background: var(--black); color: var(--white); }
+    .btn-black:hover { background: var(--red); }
+    .btn-outline { border: 2px solid var(--white); color: var(--white); }
+    .btn-outline:hover { background: var(--white); color: var(--black); }
+    .btn-whatsapp { background: #25d366; color: var(--white); width: 100%; }
+    .btn-whatsapp:hover { background: #1ebe5a; }
+    .btn-block { width: 100%; }
+    .link-btn { font-weight: 700; color: var(--gray); padding: 6px 4px; }
+    .link-btn:hover { color: var(--red); }
+    .link-btn.danger:hover { color: var(--red); }
+
+    /* ===== Hero ===== */
+    .hero {
+      position: relative;
+      min-height: clamp(420px, 72vh, 660px);
+      display: flex;
+      align-items: center;
+      color: var(--white);
+      background-color: var(--black);
+      background-image:
+        linear-gradient(270deg, rgba(0, 0, 0, 0.92) 0%, rgba(0, 0, 0, 0.72) 58%, rgba(0, 0, 0, 0.38) 100%),
+        url("https://images.pexels.com/photos/12081507/pexels-photo-12081507.jpeg?auto=compress&cs=tinysrgb&fit=crop&h=627&w=1200");
+      background-size: cover;
+      background-position: center;
+    }
+    .hero-content { max-width: 640px; padding: 48px 0; }
+    .eyebrow {
+      display: inline-block;
+      background: var(--red);
+      padding: 6px 14px;
+      border-radius: 999px;
+      font-size: 0.85rem;
+      font-weight: 800;
+      margin-bottom: 18px;
+    }
+    .hero h1 {
+      font-size: clamp(2.1rem, 7vw, 3.8rem);
+      line-height: 1.2;
+      font-weight: 900;
+      margin-bottom: 18px;
+    }
+    .hero h1 span { color: var(--red); }
+    .hero p {
+      font-size: clamp(1rem, 2.5vw, 1.15rem);
+      opacity: 0.85;
+      margin-bottom: 30px;
+      max-width: 520px;
+    }
+
+    /* ===== Sections ===== */
+    section { padding: 72px 0; }
+    .section-alt { background: var(--light); }
+    .section-head { text-align: center; margin-bottom: 34px; }
+    .section-head h2 { font-size: clamp(1.6rem, 4vw, 2.2rem); font-weight: 900; }
+    .section-head h2::after {
+      content: "";
+      display: block;
+      width: 60px; height: 4px;
+      background: var(--red);
+      border-radius: 4px;
+      margin: 10px auto 0;
+    }
+    .section-head p { color: var(--gray); margin-top: 10px; }
+
+    /* ===== Filters ===== */
+    .filters {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 8px;
+      margin-bottom: 26px;
+    }
+    .filter-btn {
+      padding: 8px 16px;
+      border-radius: 999px;
+      border: 2px solid var(--black);
+      background: var(--white);
+      font-weight: 700;
+      font-size: 0.92rem;
+      transition: all 0.2s;
+    }
+    .filter-btn:hover { border-color: var(--red); color: var(--red); }
+    .filter-btn.active { background: var(--black); color: var(--white); }
+
+    /* ===== Products ===== */
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .card {
+      background: var(--white);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      transition: transform 0.25s, box-shadow 0.25s;
+    }
+    .card:hover { transform: translateY(-4px); box-shadow: var(--shadow); }
+    .card-img { position: relative; aspect-ratio: 1 / 1; background: var(--light); }
+    .card-img img { width: 100%; height: 100%; object-fit: cover; }
+    .tag {
+      position: absolute;
+      top: 10px;
+      inset-inline-start: 10px;
+      background: var(--black);
+      color: var(--white);
+      font-size: 0.75rem;
+      font-weight: 700;
+      padding: 4px 10px;
+      border-radius: 999px;
+    }
+    .card-body {
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      flex: 1;
+      min-width: 0;
+    }
+    .card-title {
+      font-weight: 800;
+      font-size: 0.92rem;
+      line-height: 1.35;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .card-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      min-width: 0;
+    }
+    .out-text { color: var(--red); font-weight: 800; font-size: 0.82rem; }
+    .size-select {
+      width: auto;
+      min-width: 0;
+      max-width: 58%;
+      padding: 5px 6px;
+      border: 1.5px solid var(--border);
+      border-radius: 8px;
+      background: var(--white);
+      font-weight: 700;
+      font-size: 0.78rem;
+      text-overflow: ellipsis;
+      outline: none;
+    }
+    .size-select:focus { border-color: var(--red); }
+    .card-foot {
+      margin-top: auto;
+      display: flex;
+    }
+    .price { font-weight: 900; font-size: 1rem; color: var(--red); white-space: nowrap; }
+    .add-btn {
+      width: 100%;
+      background: var(--black);
+      color: var(--white);
+      padding: 8px 12px;
+      border-radius: 10px;
+      font-weight: 800;
+      font-size: 0.9rem;
+      transition: background 0.2s;
+    }
+    .add-btn:hover { background: var(--red); }
+    .add-btn:disabled { background: #9a9a9a; cursor: not-allowed; }
+    .add-btn:disabled:hover { background: #9a9a9a; }
+    .empty-msg { grid-column: 1 / -1; text-align: center; color: var(--gray); padding: 40px 0; }
+
+    /* ===== Contact ===== */
+    .contact-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; }
+    .contact-grid > * { min-width: 0; }
+    .info-item {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      padding: 14px;
+      background: var(--light);
+      border-radius: var(--radius);
+      margin-bottom: 12px;
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+    .info-icon {
+      width: 48px; height: 48px;
+      border-radius: 12px;
+      background: var(--black);
+      display: grid; place-items: center;
+      font-size: 1.3rem;
+      flex-shrink: 0;
+    }
+    .info-item strong { display: block; font-weight: 800; }
+    .info-item span { color: var(--gray); font-size: 0.95rem; }
+    .contact-form {
+      background: var(--white);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px;
+      display: grid;
+      gap: 14px;
+      min-width: 0;
+      box-shadow: var(--shadow);
+    }
+    .contact-form h3 { font-size: 1.25rem; font-weight: 900; }
+    .field label { display: block; font-weight: 700; font-size: 0.92rem; margin-bottom: 6px; }
+    .field input, .field textarea, .field select {
+      width: 100%;
+      padding: 12px 14px;
+      border: 1.5px solid var(--border);
+      border-radius: 12px;
+      background: var(--white);
+      outline: none;
+      transition: border-color 0.2s;
+    }
+    .field textarea { resize: vertical; min-height: 110px; }
+    .field input:focus, .field textarea:focus, .field select:focus { border-color: var(--red); }
+    .field select { cursor: pointer; }
+
+    /* ===== Footer ===== */
+    .footer { position: relative; background: var(--black); color: var(--white); padding: 40px 0 24px; }
+    .footer-inner { display: grid; gap: 24px; text-align: center; }
+    .footer-links { display: flex; justify-content: center; flex-wrap: wrap; gap: 20px; }
+    .footer-links a { opacity: 0.8; font-weight: 600; }
+    .footer-links a:hover { color: var(--red); opacity: 1; }
+    .footer-copy { border-top: 1px solid #222; padding-top: 18px; font-size: 0.9rem; opacity: 0.6; }
+    .seller-entry {
+      margin-top: 10px;
+      font-size: 0.8rem;
+      color: var(--white);
+      opacity: 0.45;
+      text-decoration: underline;
+    }
+    .seller-entry:hover { opacity: 1; color: var(--red); }
+    .seller-corner {
+      position: absolute;
+      bottom: 4px;
+      left: 4px;
+      width: 44px;
+      height: 44px;
+      display: grid;
+      place-items: center;
+      background: transparent;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .seller-corner::after {
+      content: "";
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: rgba(255, 255, 255, 0.18);
+    }
+
+    /* ===== Cart drawer ===== */
+    .overlay {
+      position: fixed; inset: 0;
+      background: rgba(0, 0, 0, 0.55);
+      opacity: 0; visibility: hidden;
+      transition: opacity 0.3s, visibility 0.3s;
+      z-index: 240;
+    }
+    .overlay.show { opacity: 1; visibility: visible; }
+    .cart {
+      position: fixed;
+      top: 0; bottom: 0; left: 0;
+      width: min(420px, 100%);
+      height: 100vh;
+      height: 100dvh;
+      background: var(--white);
+      z-index: 250;
+      display: flex;
+      flex-direction: column;
+      transform: translateX(-100%);
+      visibility: hidden;
+      pointer-events: none;
+      transition: transform 0.3s ease, visibility 0.3s;
+      box-shadow: 10px 0 40px rgba(0, 0, 0, 0.25);
+      overscroll-behavior: contain;
+    }
+    .cart.open {
+      transform: translateX(0);
+      visibility: visible;
+      pointer-events: auto;
+    }
+    .cart-head {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 18px 20px;
+      background: var(--black);
+      color: var(--white);
+    }
+    .cart-head h3 { font-size: 1.15rem; font-weight: 900; }
+    .icon-btn {
+      width: 40px; height: 40px;
+      border-radius: 10px;
+      background: #1f1f1f;
+      color: var(--white);
+      font-size: 1.1rem;
+      display: grid; place-items: center;
+    }
+    .icon-btn:hover { background: var(--red); }
+    .cart-items { flex: 0 1 auto; overflow-y: auto; padding: 8px 20px; }
+    .cart-item {
+      display: grid;
+      grid-template-columns: 72px minmax(0, 1fr);
+      gap: 12px;
+      padding: 14px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .cart-item > div { min-width: 0; }
+    .cart-item img {
+      width: 76px; height: 76px;
+      border-radius: 12px;
+      object-fit: cover;
+      background: var(--light);
+    }
+    .ci-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+    .ci-name { font-weight: 800; font-size: 0.95rem; line-height: 1.35; }
+    .ci-cat { color: var(--gray); font-size: 0.82rem; }
+    .ci-bottom {
+      margin-top: 10px;
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    }
+    .ci-line { font-weight: 900; color: var(--red); }
+    .qty {
+      display: inline-flex; align-items: center;
+      border: 1.5px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    .qty button {
+      width: 34px; height: 34px;
+      font-weight: 900; font-size: 1.1rem;
+      background: var(--light);
+    }
+    .qty button:hover { background: var(--black); color: var(--white); }
+    .qty span { min-width: 36px; text-align: center; font-weight: 800; }
+    .cart-empty { text-align: center; padding: 36px 10px; color: var(--gray); }
+    .cart-empty .big { font-size: 3rem; margin-bottom: 10px; }
+    .cart-empty p { margin-bottom: 18px; }
+    .cart-foot {
+      padding: 18px 20px 22px;
+      border-top: 1px solid var(--border);
+      background: var(--white);
+    }
+    .cart-total-row {
+      display: flex; justify-content: space-between; align-items: center;
+      margin-bottom: 14px;
+      font-size: 1.05rem;
+    }
+    .cart-total-row strong { font-size: 1.35rem; font-weight: 900; color: var(--red); }
+    .cart-foot .link-btn { display: block; width: 100%; margin-top: 10px; text-align: center; }
+
+    /* ===== Toast ===== */
+    .toast {
+      position: fixed;
+      bottom: 24px;
+      left: 50%;
+      transform: translate(-50%, 140%);
+      background: var(--black);
+      color: var(--white);
+      padding: 12px 20px;
+      border-radius: 12px;
+      font-weight: 700;
+      font-size: 0.95rem;
+      box-shadow: var(--shadow);
+      z-index: 400;
+      transition: transform 0.35s ease;
+      max-width: calc(100% - 32px);
+      text-align: center;
+    }
+    .toast.show { transform: translate(-50%, 0); }
+    .toast::before { content: "✓ "; color: var(--red); font-weight: 900; }
+
+    /* ===== Buttons & helpers (shared) ===== */
+    .btn-sm { padding: 10px 16px; font-size: 0.92rem; border-radius: 10px; }
+    .btn-light { background: var(--light); color: var(--black); }
+    .btn-light:hover { background: #e4e4e4; }
+    .btn-ghost { background: transparent; color: var(--white); border: 1.5px solid #333; }
+    .btn-ghost:hover { border-color: var(--red); color: var(--red); }
+
+    .err { color: var(--red); font-weight: 700; font-size: 0.9rem; min-height: 1.2em; }
+    .hint { color: var(--gray); font-size: 0.85rem; }
+
+    /* ===== Modals (login / checkout) ===== */
+    .login-modal {
+      position: fixed; inset: 0;
+      background: rgba(0, 0, 0, 0.6);
+      display: flex; align-items: center; justify-content: center;
+      overflow-y: auto;
+      padding: 16px;
+      z-index: 310;
+    }
+    .login-card {
+      margin: auto;
+      background: var(--white);
+      border-radius: var(--radius);
+      padding: 24px;
+      width: min(420px, 100%);
+      display: grid;
+      gap: 14px;
+      box-shadow: var(--shadow);
+    }
+    .login-card h3 { font-size: 1.2rem; font-weight: 900; }
+    .login-form { display: grid; gap: 14px; }
+    .login-actions { display: flex; gap: 10px; }
+    .login-actions .btn { flex: 1; }
+
+    /* ===== Admin view (البائع فقط) ===== */
+    .admin-view { min-height: 100vh; background: var(--light); }
+    .dash-head {
+      position: sticky; top: 0; z-index: 20;
+      background: var(--black);
+      color: var(--white);
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+      gap: 10px;
+      padding: 12px 16px;
+    }
+    .dash-title { font-weight: 900; font-size: 1.1rem; }
+    .dash-user { font-size: 0.8rem; opacity: 0.7; direction: ltr; text-align: start; }
+    .dash-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .dash-body { max-width: 1100px; margin: 0 auto; padding: 16px 14px 60px; }
+    .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-bottom: 18px; }
+    .stat {
+      background: var(--white);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px 6px;
+      text-align: center;
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+    .stat strong { display: block; font-size: 1.15rem; font-weight: 900; color: var(--red); }
+    .stat span { color: var(--gray); font-size: 0.85rem; }
+    .dash-tabs { display: flex; gap: 10px; margin-bottom: 18px; flex-wrap: wrap; }
+    .new-count {
+      display: inline-block;
+      background: var(--red);
+      color: var(--white);
+      border-radius: 999px;
+      padding: 2px 8px;
+      font-size: 0.75rem;
+      margin-inline-start: 6px;
+    }
+    .panel {
+      background: var(--white);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px;
+      margin-bottom: 20px;
+    }
+    .panel h3 { font-weight: 900; margin-bottom: 14px; }
+    .form-grid { display: grid; gap: 12px; }
+    .form-grid .full { grid-column: 1 / -1; }
+    .field input[type="file"] { padding: 10px; background: var(--light); }
+    .actions-row { display: flex; flex-wrap: wrap; gap: 10px; }
+    .img-previews { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+    .prev {
+      position: relative;
+      width: 80px; height: 80px;
+      border-radius: 10px;
+      overflow: hidden;
+      background: var(--light);
+    }
+    .prev img { width: 100%; height: 100%; object-fit: cover; }
+    .prev-remove {
+      position: absolute; top: 4px; inset-inline-end: 4px;
+      width: 24px; height: 24px;
+      border-radius: 50%;
+      background: var(--black);
+      color: var(--white);
+      font-size: 0.75rem;
+      display: grid; place-items: center;
+    }
+    .prev-remove:hover { background: var(--red); }
+    .table-row {
+      display: grid;
+      grid-template-columns: 56px minmax(0, 1fr);
+      gap: 10px 12px;
+      align-items: center;
+      padding: 12px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .table-row > div { min-width: 0; overflow-wrap: anywhere; }
+    .table-row img { width: 56px; height: 56px; border-radius: 10px; object-fit: cover; background: var(--light); }
+    .row-actions { grid-column: 1 / -1; display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+    .mini-btn { padding: 7px 12px; border-radius: 8px; font-weight: 700; font-size: 0.85rem; background: var(--light); }
+    .mini-btn:hover { background: var(--black); color: var(--white); }
+    .mini-btn.del:hover { background: var(--red); }
+    .empty-note { color: var(--gray); text-align: center; padding: 24px 0; }
+    .order-card {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+      margin-bottom: 12px;
+      overflow-wrap: anywhere;
+    }
+    .order-card.is-new { border-color: var(--red); box-shadow: 0 0 0 1px var(--red) inset; }
+    .order-top {
+      display: flex; justify-content: space-between; align-items: center;
+      flex-wrap: wrap; gap: 8px; margin-bottom: 8px;
+    }
+    .order-info { font-size: 0.92rem; display: grid; gap: 4px; margin-bottom: 10px; }
+    .order-info b { font-weight: 800; }
+    .order-info a { color: var(--red); font-weight: 700; }
+    .order-items {
+      color: var(--gray);
+      font-size: 0.92rem;
+      margin-bottom: 10px;
+      background: var(--light);
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+    .status {
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1.5px solid var(--border);
+      font-weight: 700;
+      background: var(--white);
+    }
+
+    /* ===== مقاسات الحذاء وكمياتها (لوحة البائع) ===== */
+    .sizes-boxes { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
+    .size-box {
+      display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+      max-width: 100%;
+      background: var(--light);
+      border: 1.5px solid var(--border);
+      border-radius: 12px;
+      padding: 8px 10px;
+    }
+    .size-num {
+      background: var(--black); color: var(--white);
+      border-radius: 8px; padding: 6px 10px; font-weight: 900;
+      min-width: 46px; text-align: center;
+    }
+    .size-qty-label { font-size: 0.8rem; color: var(--gray); }
+    .size-qty {
+      width: 70px; padding: 7px 8px;
+      border: 1.5px solid var(--border); border-radius: 8px;
+      text-align: center; font-weight: 800; background: var(--white);
+    }
+    .size-qty:focus { outline: none; border-color: var(--red); }
+    .size-remove {
+      width: 28px; height: 28px; border-radius: 50%;
+      background: var(--black); color: var(--white); font-size: 0.8rem;
+      display: grid; place-items: center;
+    }
+    .size-remove:hover { background: var(--red); }
+    .size-add-row { display: flex; gap: 10px; flex-wrap: wrap; }
+    .size-add-row input {
+      flex: 1; min-width: 140px;
+      padding: 10px 12px; border: 1.5px solid var(--border); border-radius: 10px; outline: none;
+    }
+    .size-add-row input:focus { border-color: var(--red); }
+
+    /* ===== حركة ناعمة عند التنقل بين المتجر ولوحة البائع ===== */
+    @keyframes viewFade {
+      from { opacity: 0; }
+      to { opacity: 1; }
+    }
+    @keyframes viewIn {
+      from { opacity: 0; transform: translateY(14px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    .view-enter { animation: viewFade 0.28s ease; }
+    .login-modal { animation: viewFade 0.22s ease; }
+    .login-card { animation: viewIn 0.28s ease; }
+
+    /* ===== Responsive ===== */
+    @media (max-width: 360px) {
+      .cart-btn { padding: 8px 12px; font-size: 0.9rem; }
+      .logo { font-size: 0.96rem; gap: 6px; }
+      .stats { grid-template-columns: minmax(0, 1fr); }
+    }
+    @media (min-width: 520px) {
+      .table-row { grid-template-columns: 56px minmax(0, 1fr) auto; }
+      .row-actions { grid-column: auto; }
+    }
+    @media (min-width: 640px) {
+      .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; }
+      .form-grid { grid-template-columns: 1fr 1fr; }
+    }
+    @media (min-width: 860px) {
+      .menu-btn { display: none; }
+      .nav {
+        display: flex;
+        position: static;
+        flex-direction: row;
+        gap: 26px;
+        padding: 0;
+        border: none;
+        background: none;
+      }
+      .nav a {
+        border: none;
+        padding: 0;
+        font-size: 0.95rem;
+        opacity: 0.85;
+      }
+      .nav a:hover { opacity: 1; }
+      .contact-grid { grid-template-columns: 1fr 1.2fr; align-items: start; }
+      .footer-inner { grid-template-columns: 1fr auto; text-align: start; align-items: center; }
+      .footer-links { justify-content: flex-end; }
+      .footer-copy { grid-column: 1 / -1; }
+    }
+    @media (min-width: 1024px) {
+      .grid { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 24px; }
+      section { padding: 88px 0; }
+    }
+  </style>
+</head>
+<body id="top">
+
+  <!-- =========================================================
+       واجهة المشتري (المتجر) - تختفي كلها عند دخول البائع
+       ========================================================= -->
+  <div id="storeView">
+
+    <!-- ===== Header ===== -->
+    <header class="header">
+      <div class="container header-inner">
+        <button type="button" class="logo" id="logoLink" aria-label="خطوة ستايل - الرئيسية">
+          <span class="logo-mark">خ</span>
+          <span>خطوة ستايل</span>
+        </button>
+
+        <nav class="nav" id="nav" aria-label="القائمة الرئيسية">
+          <a href="#top">الرئيسية</a>
+          <a href="#products">المنتجات</a>
+          <a href="#contact">اتصل بنا</a>
+        </nav>
+
+        <div class="header-actions">
+          <button class="menu-btn" id="menuBtn" aria-label="فتح القائمة" aria-expanded="false" aria-controls="nav">
+            <span></span><span></span><span></span>
+          </button>
+          <button class="cart-btn" id="cartBtn" aria-label="فتح سلة المشتريات">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/>
+              <line x1="3" y1="6" x2="21" y2="6"/>
+              <path d="M16 10a4 4 0 0 1-8 0"/>
+            </svg>
+            <span>السلة</span>
+            <span class="cart-badge" id="cartBadge">0</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <!-- ===== Hero ===== -->
+      <section class="hero" id="hero" style="padding: 0;">
+        <div class="container">
+          <div class="hero-content">
+            <span class="eyebrow">مجموعة الموسم الجديد 2026</span>
+            <h1>خطوتك الأنيقة <span>تبدأ من هنا</span></h1>
+            <p>أحذية رجالية ونسائية ورياضية وللأطفال، بجودة عالية وتصاميم عصرية تناسب كل خطوة في يومك.</p>
+            <a href="#products" class="btn btn-primary">تسوّق الآن</a>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===== Products ===== -->
+      <section id="products">
+        <div class="container">
+          <div class="section-head">
+            <h2>منتجاتنا</h2>
+            <p>اختر الفئة التي تناسبك وأضف ما يعجبك إلى السلة</p>
+          </div>
+
+          <div class="filters" id="filters" role="group" aria-label="تصفية حسب الفئة"></div>
+
+          <div class="grid" id="productGrid"></div>
+        </div>
+      </section>
+
+      <!-- ===== Contact ===== -->
+      <section id="contact" class="section-alt">
+        <div class="container">
+          <div class="section-head">
+            <h2>اتصل بنا</h2>
+            <p>فريقنا جاهز للإجابة على استفساراتك في أي وقت</p>
+          </div>
+
+          <div class="contact-grid">
+            <div>
+              <div class="info-item">
+                <div class="info-icon">📞</div>
+                <div>
+                  <strong>الهاتف</strong>
+                  <span dir="ltr">+966 50 000 0000</span>
+                </div>
+              </div>
+              <div class="info-item">
+                <div class="info-icon">✉️</div>
+                <div>
+                  <strong>البريد الإلكتروني</strong>
+                  <span>info@stepstyle.com</span>
+                </div>
+              </div>
+              <div class="info-item">
+                <div class="info-icon">📍</div>
+                <div>
+                  <strong>العنوان</strong>
+                  <span>الرياض، حي العليا، شارع التحلية</span>
+                </div>
+              </div>
+              <div class="info-item">
+                <div class="info-icon">🕒</div>
+                <div>
+                  <strong>ساعات العمل</strong>
+                  <span>يومياً من 10 صباحاً حتى 12 منتصف الليل</span>
+                </div>
+              </div>
+            </div>
+
+            <form class="contact-form" id="contactForm">
+              <h3>أرسل لنا رسالة</h3>
+              <div class="field">
+                <label for="cName">الاسم</label>
+                <input type="text" id="cName" required placeholder="اسمك الكريم">
+              </div>
+              <div class="field">
+                <label for="cPhone">رقم الجوال</label>
+                <input type="tel" id="cPhone" required placeholder="05xxxxxxxx" dir="ltr">
+              </div>
+              <div class="field">
+                <label for="cMsg">رسالتك</label>
+                <textarea id="cMsg" required placeholder="اكتب استفسارك هنا..."></textarea>
+              </div>
+              <button type="submit" class="btn btn-black">إرسال</button>
+            </form>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- ===== Footer ===== -->
+    <footer class="footer">
+      <div class="container footer-inner">
+        <a href="#top" class="logo" style="justify-content: center;" aria-label="خطوة ستايل - الرئيسية">
+          <span class="logo-mark">خ</span>
+          <span>خطوة ستايل</span>
+        </a>
+        <nav class="footer-links" aria-label="روابط التذييل">
+          <a href="#top">الرئيسية</a>
+          <a href="#products">المنتجات</a>
+          <a href="#contact">اتصل بنا</a>
+        </nav>
+        <div class="footer-copy">
+          © <span id="year"></span> خطوة ستايل. جميع الحقوق محفوظة.
+          <div>
+            <button type="button" class="seller-entry hidden" id="sellerEntry" data-seller-entry>لوحة البائع</button>
+          </div>
+        </div>
+      </div>
+      <button type="button" class="seller-corner" id="sellerCorner" aria-label="دخول خاص"></button>
+    </footer>
+
+  </div>
+
+  <!-- ===== Cart Drawer (خارج storeView لتثبيت موضعه على الشاشة دائماً) ===== -->
+  <div class="overlay" id="overlay"></div>
+  <aside class="cart" id="cart" aria-hidden="true" aria-label="سلة المشتريات">
+    <div class="cart-head">
+      <h3>سلة المشتريات</h3>
+      <button class="icon-btn" id="closeCart" aria-label="إغلاق السلة">✕</button>
+    </div>
+    <div class="cart-items" id="cartItems"></div>
+    <div class="cart-foot">
+      <div class="cart-total-row">
+        <span>المجموع</span>
+        <strong id="cartTotal">0 دج</strong>
+      </div>
+      <button class="btn btn-primary btn-block" id="checkoutBtn">إتمام الطلب</button>
+      <button class="link-btn" id="clearCart">إفراغ السلة</button>
+    </div>
+  </aside>
+
+  <!-- =========================================================
+       لوحة البائع - تظهر فقط بعد تسجيل دخول المالك
+       ========================================================= -->
+  <div class="admin-view hidden" id="adminView">
+    <div class="dash-head">
+      <div>
+        <div class="dash-title">لوحة البائع</div>
+        <div class="dash-user" id="adminUser"></div>
+      </div>
+      <div class="dash-actions">
+        <button class="btn btn-ghost btn-sm" id="closeAdminBtn" title="الانتقال إلى صفحة المتجر الرئيسية مع بقاء الجلسة">عرض المتجر</button>
+        <button class="btn btn-ghost btn-sm" id="logoutBtn">تسجيل الخروج</button>
+      </div>
+    </div>
+    <div class="dash-body">
+      <div class="stats" id="adminStats"></div>
+      <div class="dash-tabs" id="adminTabs"></div>
+      <div id="adminContent"></div>
+    </div>
+  </div>
+
+  <!-- ===== دخول البائع ===== -->
+  <div class="login-modal hidden" id="loginModal" role="dialog" aria-modal="true" aria-labelledby="loginTitle">
+    <div class="login-card">
+      <h3 id="loginTitle">تسجيل دخول البائع</h3>
+      <form class="login-form" id="loginForm">
+        <div class="field">
+          <label for="loginPass">كلمة السر</label>
+          <input type="password" id="loginPass" required autocomplete="current-password" dir="ltr" placeholder="أدخل كلمة السر">
+        </div>
+        <p class="err" id="loginErr"></p>
+        <div class="login-actions">
+          <button type="submit" class="btn btn-black btn-sm">دخول</button>
+        </div>
+      </form>
+      <button type="button" class="link-btn" id="loginCancel">إلغاء</button>
+    </div>
+  </div>
+
+  <!-- ===== بيانات التوصيل (إتمام الطلب) ===== -->
+  <div class="login-modal hidden" id="checkoutModal" role="dialog" aria-modal="true" aria-labelledby="checkoutTitle">
+    <form class="login-card" id="checkoutForm" novalidate>
+      <h3 id="checkoutTitle">بيانات التوصيل</h3>
+      <div class="field">
+        <label for="cusName">الاسم الكامل</label>
+        <input type="text" id="cusName" maxlength="80" autocomplete="name">
+      </div>
+      <div class="field">
+        <label for="cusPhone">رقم الجوال</label>
+        <input type="tel" id="cusPhone" placeholder="05xxxxxxxx" dir="ltr" autocomplete="tel">
+      </div>
+      <div class="field">
+        <label for="cusAddress">العنوان بالتفصيل</label>
+        <textarea id="cusAddress" rows="2" autocomplete="street-address"></textarea>
+      </div>
+      <div class="field">
+        <label for="cusNotes">ملاحظات (اختياري)</label>
+        <textarea id="cusNotes" rows="2"></textarea>
+      </div>
+      <div class="cart-total-row" style="margin-bottom: 0;">
+        <span>المجموع</span>
+        <strong id="checkoutTotal">0 دج</strong>
+      </div>
+      <p class="hint">بعد الضغط على إرسال، سيصل طلبك ومعلوماتك إلى سجل الطلبات في صفحة البائع.</p>
+      <p class="err" id="checkoutErr"></p>
+      <div class="login-actions">
+        <button type="submit" class="btn btn-primary" id="checkoutSubmit">إرسال</button>
+        <button type="button" class="btn btn-light" id="checkoutCancel">إلغاء</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    /* =========================================================
+       الإعدادات
+       ========================================================= */
+    const STORE_NAME = "خطوة ستايل";
+    const CURRENCY = "دج";
+    const MAX_IMAGES = 6;
+
+    // دخول البائع بكلمة سر فقط. الكلمة الحالية 1111، وأي تغيير لاحق يبقى محفوظاً
+    // في هذا المتصفح حتى بعد تسجيل الخروج أو تحديث الصفحة.
+    const DEFAULT_PASSWORD = "1111";
+
+    const ROLES = Object.freeze({ BUYER: "buyer", SELLER: "seller" });
+    const ROUTES = Object.freeze({ STORE: "store", ADMIN: "admin" });
+
+    const ROLE_KEY = "step_style_user_role_v2";
+    const SESSION_LABEL_KEY = "step_style_seller_label_v2";
+    const PASSWORD_KEY = "step_style_seller_password_v2";
+    const SESSION_KEY = "step_style_seller_logged_in_v2";
+
+    const SHOES_KEY = "step_style_shoes_v2";
+    const ORDERS_KEY = "step_style_orders_v2";
+    const ORDER_COUNTER_KEY = "step_style_order_counter_v2";
+    const MESSAGES_KEY = "step_style_messages_v2";
+    const CART_KEY = "step_style_cart_v1";
+
+    const categories = {
+      all: "الكل",
+      men: "رجالي",
+      women: "نسائي",
+      sport: "رياضي",
+      kids: "أطفال"
+    };
+
+    const FALLBACK_IMG = "data:image/svg+xml;charset=UTF-8," + encodeURIComponent(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400"><rect width="100%" height="100%" fill="#f4f4f4"/><text x="50%" y="50%" text-anchor="middle" fill="#999" font-size="26" font-family="Arial">No Image</text></svg>'
+    );
+
+    const DEFAULT_SHOES = [
+      { id: 1, name: "حذاء أوكسفورد جلد كلاسيكي", category: "men", price: 350, stock: 10, sizes: ["40","41","42","43","44"], description: "حذاء جلد أسود بتصميم كلاسيكي مناسب للمناسبات الرسمية.", images: ["https://images.pexels.com/photos/4161710/pexels-photo-4161710.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940"] },
+      { id: 2, name: "لوفر جلد أسود أنيق", category: "men", price: 280, stock: 12, sizes: ["40","41","42","43","44"], description: "لوفر جلد ناعم بنعل مريح للاستخدام اليومي.", images: ["https://images.pexels.com/photos/10259873/pexels-photo-10259873.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940"] },
+      { id: 3, name: "حذاء رجالي جلد متعدد الأنماط", category: "men", price: 320, stock: 8, sizes: ["41","42","43","44","45"], description: "حذاء جلد عملي يناسب الشغل والمناسبات.", images: ["https://images.pexels.com/photos/19166246/pexels-photo-19166246.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940"] },
+      { id: 4, name: "كعب ستيلتو أسود كلاسيكي", category: "women", price: 220, stock: 9, sizes: ["36","37","38","39","40"], description: "كعب ستيلتو أنيق يناسب السهرات والمناسبات.", images: ["https://images.pexels.com/photos/27204295/pexels-photo-27204295.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940"] },
+      { id: 5, name: "حذاء كعب عالٍ أنيق", category: "women", price: 200, stock: 14, sizes: ["36","37","38","39","40"], description: "كعب عالٍ بتصميم رشيق وخامة ناعمة.", images: ["https://images.pexels.com/photos/27204280/pexels-photo-27204280.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940"] },
+      { id: 6, name: "بوت كعب جلد كاميل", category: "women", price: 380, stock: 6, sizes: ["37","38","39","40"], description: "بوت جلد بكعب متوسط لإطلالة شتوية أنيقة.", images: ["https://images.pexels.com/photos/27274318/pexels-photo-27274318.png?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940"] },
+      { id: 7, name: "حذاء جري خفيف الوزن", category: "sport", price: 260, stock: 15, sizes: ["39","40","41","42","43","44"], description: "حذاء جري خفيف بنعل مرن يمتص الصدمات.", images: ["https://images.pexels.com/photos/2404959/pexels-photo-2404959.png?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940"] },
+      { id: 8, name: "سنيكرز أبيض بلمسات زرقاء", category: "sport", price: 240, stock: 11, sizes: ["39","40","41","42","43","44"], description: "سنيكرز عصري بخامة مريحة للمشي والاستخدام اليومي.", images: ["https://images.pexels.com/photos/24702077/pexels-photo-24702077.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940"] },
+      { id: 9, name: "حذاء رياضي بتصميم SUPER", category: "sport", price: 300, stock: 7, sizes: ["40","41","42","43","44","45"], description: "حذاء رياضي بتصميم جريء وتهوية جيدة.", images: ["https://images.pexels.com/photos/29342147/pexels-photo-29342147.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940"] },
+      { id: 10, name: "سنيكرز أطفال بخطوط ملونة", category: "kids", price: 150, stock: 20, sizes: ["28","29","30","31","32","33","34","35"], description: "سنيكرز مريح للأطفال بخطوط ملونة مرحة.", images: ["https://images.pexels.com/photos/26775749/pexels-photo-26775749.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940"] },
+      { id: 11, name: "حذاء أطفال رياضي أزرق", category: "kids", price: 130, stock: 18, sizes: ["28","29","30","31","32","33","34"], description: "حذاء رياضي خفيف للأطفال بلون أزرق مميز.", images: ["https://images.pexels.com/photos/19869760/pexels-photo-19869760.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940"] },
+      { id: 12, name: "سنيكرز أطفال أزرق عصري", category: "kids", price: 140, stock: 16, sizes: ["28","29","30","31","32","33","34","35"], description: "سنيكرز عصري للأطفال بتصميم عملي ومريح.", images: ["https://images.pexels.com/photos/19869759/pexels-photo-19869759.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940"] }
+    ];
+
+    /* =========================================================
+       التخزين المحلي والحالة
+       ========================================================= */
+    const memoryStore = {};
+
+    function storageGet(key) {
+      try {
+        const value = localStorage.getItem(key);
+        return value === null ? (memoryStore[key] ?? null) : value;
+      } catch (e) {
+        return memoryStore[key] ?? null;
+      }
+    }
+
+    function storageSet(key, value) {
+      memoryStore[key] = String(value);
+      try {
+        localStorage.setItem(key, String(value));
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function storageRemove(key) {
+      delete memoryStore[key];
+      try { localStorage.removeItem(key); } catch (e) {}
+    }
+
+    function readJSON(key, fallback) {
+      try {
+        const raw = storageGet(key);
+        return raw ? JSON.parse(raw) : fallback;
+      } catch (e) {
+        return fallback;
+      }
+    }
+
+    function writeJSON(key, value) {
+      return storageSet(key, JSON.stringify(value));
+    }
+
+    /* =========================================================
+       إدارة الصلاحيات ومصدر البيانات الموحّد (Single Source of Truth)
+       ========================================================= */
+    function getSellerPassword() {
+      return storageGet(PASSWORD_KEY) || DEFAULT_PASSWORD;
+    }
+
+    function getAuth() {
+      const hasSession = storageGet(SESSION_KEY) === "1";
+      const storedRole = storageGet(ROLE_KEY);
+      if (hasSession && (storedRole === ROLES.SELLER || storedRole === null)) {
+        if (storedRole === null) storageSet(ROLE_KEY, ROLES.SELLER);
+        return { role: ROLES.SELLER, isSeller: true };
+      }
+      return { role: ROLES.BUYER, isSeller: false };
+    }
+
+    function isSellerLoggedIn() {
+      return getAuth().isSeller;
+    }
+
+    // مصدر واحد موحّد لقراءة وحفظ الأحذية والطلبات بين البائع والمشتري
+    const StoreDB = {
+      getShoes() {
+        const data = readJSON(SHOES_KEY, null);
+        if (Array.isArray(data)) {
+          return data.map(normalizeShoe).filter((s) => s.id && s.name);
+        }
+        const seed = DEFAULT_SHOES.map((s) => normalizeShoe({
+          ...s,
+          sizes: [...s.sizes],
+          images: [...s.images]
+        }));
+        writeJSON(SHOES_KEY, seed);
+        return seed;
+      },
+      saveShoes(list) {
+        const normalized = (Array.isArray(list) ? list : [])
+          .map(normalizeShoe)
+          .filter((s) => s.id && s.name);
+        if (!writeJSON(SHOES_KEY, normalized)) return false;
+        shoes = normalized;
+        return true;
+      },
+      getOrders() {
+        const data = readJSON(ORDERS_KEY, []);
+        if (!Array.isArray(data)) return [];
+        return data
+          .map((o) => ({
+            ...o,
+            id: Number(o.id),
+            total: Number(o.total) || 0,
+            items: Array.isArray(o.items) ? o.items : []
+          }))
+          .filter((o) => o.id)
+          .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+      },
+      saveOrders(list) {
+        const clean = (Array.isArray(list) ? list : []).filter((o) => o && o.id);
+        if (!writeJSON(ORDERS_KEY, clean)) return false;
+        orders = clean;
+        return true;
+      }
+    };
+
+    function loadShoesData() { return StoreDB.getShoes(); }
+    function loadOrdersData() { return StoreDB.getOrders(); }
+    function saveShoes() { return StoreDB.saveShoes(shoes); }
+    function saveOrders() { return StoreDB.saveOrders(orders); }
+
+    let shoes = StoreDB.getShoes();
+    let orders = StoreDB.getOrders();
+
+    let activeCategory = "all";
+    let cart = loadCart();          // [{ id, size, qty }]
+    let toastTimer = null;
+
+    let adminTab = "orders";        // orders | add | shoes | password
+    let editingId = null;
+    let keptImages = [];            // صور موجودة للحذاء أثناء التعديل
+    let removedImages = [];
+    let sizeDraft = [];             // مربعات المقاسات: [{ size: "39", qty: 3 }]
+    let newFiles = [];              // ملفات صور جديدة قبل الحفظ
+    let saving = false;
+
+
+    /* =========================================================
+       عناصر الصفحة
+       ========================================================= */
+    const $ = (sel) => document.querySelector(sel);
+    const filtersEl = $("#filters");
+    const gridEl = $("#productGrid");
+    const cartEl = $("#cart");
+    const overlayEl = $("#overlay");
+    const cartItemsEl = $("#cartItems");
+    const cartTotalEl = $("#cartTotal");
+    const cartBadgeEl = $("#cartBadge");
+    const checkoutBtn = $("#checkoutBtn");
+    const toastEl = $("#toast");
+    const navEl = $("#nav");
+    const menuBtn = $("#menuBtn");
+
+    /* =========================================================
+       أدوات مساعدة
+       ========================================================= */
+    function esc(str) {
+      return String(str ?? "").replace(/[&<>"']/g, (c) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      })[c]);
+    }
+
+    function formatPrice(n) {
+      return Number(n).toLocaleString("en-US") + " " + CURRENCY;
+    }
+
+    function toast(msg, duration = 2600) {
+      toastEl.textContent = msg;
+      toastEl.classList.add("show");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toastEl.classList.remove("show"), duration);
+    }
+
+    function friendly(err) {
+      return (err && err.message) || "حدث خطأ غير متوقع، حاول مرة أخرى";
+    }
+
+    function normalizeShoe(r) {
+      const raw = Array.isArray(r.sizes) ? r.sizes : [];
+      const totalStock = Math.max(0, Number(r.stock) || 0);
+      let sizes;
+
+      if (raw.length && typeof raw[0] === "object" && raw[0] !== null) {
+        // الصيغة الجديدة: كل مقاس له كميته
+        sizes = raw
+          .map((e) => ({ size: String(e.size ?? "").trim(), qty: Math.max(0, parseInt(e.qty, 10) || 0) }))
+          .filter((e) => e.size);
+      } else if (raw.length) {
+        // بيانات قديمة: نوزع الكمية المخزّنة بالتساوي على المقاسات
+        const each = Math.floor(totalStock / raw.length);
+        sizes = raw.map((z, i) => ({
+          size: String(z).trim(),
+          qty: i === 0 ? totalStock - each * (raw.length - 1) : each
+        })).filter((e) => e.size);
+      } else {
+        sizes = [];
+      }
+
+      return {
+        id: Number(r.id),
+        name: r.name,
+        category: r.category,
+        price: Number(r.price),
+        stock: sizes.length ? sizes.reduce((sum, e) => sum + e.qty, 0) : totalStock,
+        sizes,
+        description: r.description || "",
+        images: Array.isArray(r.images) ? r.images : []
+      };
+    }
+
+    // الكمية المتاحة فعلياً في السلة لمقاس محدد
+    function availableFor(shoe, size) {
+      const entry = shoe.sizes.find((e) => e.size === size);
+      return entry ? entry.qty : shoe.stock;
+    }
+
+    function shoeStock(shoe) {
+      return shoe.sizes.length
+        ? shoe.sizes.reduce((sum, e) => sum + e.qty, 0)
+        : shoe.stock;
+    }
+
+    function getShoe(id) {
+      return shoes.find((s) => s.id === id);
+    }
+
+    function imageOf(s) {
+      return s.images[0] || FALLBACK_IMG;
+    }
+
+    function cartTotal() {
+      return cart.reduce((sum, i) => {
+        const s = getShoe(i.id);
+        return s ? sum + s.price * i.qty : sum;
+      }, 0);
+    }
+
+    function usedStock(id, size) {
+      return cart.filter((i) => i.id === id && i.size === size).reduce((sum, i) => sum + i.qty, 0);
+    }
+
+    /* =========================================================
+       السلة (محفوظة في المتصفح)
+       ========================================================= */
+    function loadCart() {
+      try {
+        const data = readJSON(CART_KEY, []);
+        if (!Array.isArray(data)) return [];
+        return data
+          .map((i) => ({
+            id: Number(i.id),
+            size: String(i.size || ""),
+            qty: Math.max(1, parseInt(i.qty, 10) || 1)
+          }))
+          .filter((i) => i.id);
+      } catch (e) {
+        return [];
+      }
+    }
+
+    function saveCart() {
+      writeJSON(CART_KEY, cart);
+    }
+
+    // إزالة المنتجات المحذوفة وضبط الكميات حسب المخزون المتاح
+    function pruneCart() {
+      const used = {};
+      cart = cart.filter((i) => {
+        const s = getShoe(i.id);
+        if (!s) return false;
+        const key = `${i.id}|${i.size}`;
+        const limit = availableFor(s, i.size);
+        const already = used[key] || 0;
+        const q = Math.min(i.qty, Math.max(0, limit - already));
+        used[key] = already + q;
+        i.qty = q;
+        return q > 0;
+      });
+    }
+
+    /* =========================================================
+       عرض المتجر (المشتري)
+       ========================================================= */
+    function renderFilters() {
+      filtersEl.innerHTML = Object.entries(categories).map(([key, label]) => `
+        <button class="filter-btn ${key === activeCategory ? "active" : ""}"
+                data-cat="${key}" aria-pressed="${key === activeCategory}">${label}</button>
+      `).join("");
+    }
+
+    function productCardHTML(s) {
+      const out = s.stock <= 0;
+      const inStockSizes = s.sizes.filter((e) => e.qty > 0);
+      const sizesHTML = s.sizes.length && !out
+        ? `<select class="size-select" data-size-for="${s.id}" aria-label="اختر المقاس">
+             ${inStockSizes.map((e) => `<option value="${esc(e.size)}">مقاس ${esc(e.size)} (${e.qty})</option>`).join("")}
+           </select>`
+        : (out ? '<span class="out-text">نفد</span>' : "");
+      return `
+        <article class="card">
+          <div class="card-img">
+            <span class="tag">${categories[s.category] || ""}</span>
+            <img src="${esc(imageOf(s))}" alt="${esc(s.name)}" loading="lazy">
+          </div>
+          <div class="card-body">
+            <h3 class="card-title" title="${esc(s.name)}">${esc(s.name)}</h3>
+            <div class="card-meta">
+              <span class="price">${formatPrice(s.price)}</span>
+              ${sizesHTML}
+            </div>
+            <div class="card-foot">
+              <button class="add-btn" data-add="${s.id}" ${out ? "disabled" : ""}
+                      aria-label="أضف ${esc(s.name)} إلى السلة">${out ? "غير متوفر" : "شراء"}</button>
+            </div>
+          </div>
+        </article>`;
+    }
+
+    function renderProducts() {
+      const list = activeCategory === "all"
+        ? shoes
+        : shoes.filter((s) => s.category === activeCategory);
+
+      gridEl.innerHTML = list.length
+        ? list.map(productCardHTML).join("")
+        : `<p class="empty-msg">لا توجد منتجات في هذه الفئة حالياً.</p>`;
+    }
+
+    function renderCart() {
+      if (cart.length === 0) {
+        cartItemsEl.innerHTML = `
+          <div class="cart-empty">
+            <div class="big">🛍️</div>
+            <p>سلتك فارغة حالياً</p>
+            <button class="btn btn-black" data-close-shop>ابدأ التسوق</button>
+          </div>`;
+      } else {
+        cartItemsEl.innerHTML = cart.map((item, idx) => {
+          const s = getShoe(item.id);
+          if (!s) return "";
+          return `
+            <div class="cart-item">
+              <img src="${esc(imageOf(s))}" alt="${esc(s.name)}">
+              <div>
+                <div class="ci-top">
+                  <div>
+                    <div class="ci-name">${esc(s.name)}</div>
+                    <div class="ci-cat">${item.size ? `المقاس ${esc(item.size)} · ` : ""}${formatPrice(s.price)}</div>
+                  </div>
+                  <button class="link-btn danger" data-remove="${idx}" aria-label="حذف ${esc(s.name)}">حذف</button>
+                </div>
+                <div class="ci-bottom">
+                  <div class="qty">
+                    <button data-dec="${idx}" aria-label="تقليل الكمية">−</button>
+                    <span>${item.qty}</span>
+                    <button data-inc="${idx}" aria-label="زيادة الكمية">+</button>
+                  </div>
+                  <span class="ci-line">${formatPrice(s.price * item.qty)}</span>
+                </div>
+              </div>
+            </div>`;
+        }).join("");
+      }
+
+      cartTotalEl.textContent = formatPrice(cartTotal());
+      checkoutBtn.disabled = cart.length === 0;
+    }
+
+    function updateBadge() {
+      const count = cart.reduce((sum, i) => sum + i.qty, 0);
+      cartBadgeEl.textContent = count;
+      cartBadgeEl.classList.remove("bump");
+      void cartBadgeEl.offsetWidth;
+      cartBadgeEl.classList.add("bump");
+    }
+
+    function commit() {
+      saveCart();
+      renderCart();
+      updateBadge();
+    }
+
+    /* =========================================================
+       عمليات السلة
+       ========================================================= */
+    function addToCart(id) {
+      const s = getShoe(id);
+      if (!s) return;
+      const sel = document.querySelector(`[data-size-for="${id}"]`);
+      const size = sel ? sel.value : "";
+      if (sel && !size) return toast("نفدت كل المقاسات من هذا المنتج");
+      if (usedStock(id, size) + 1 > availableFor(s, size)) {
+        return toast(`وصلت للحد المتوفر من المقاس ${size || "المحدد"}`);
+      }
+
+      const item = cart.find((i) => i.id === id && i.size === size);
+      if (item) item.qty++;
+      else cart.push({ id, size, qty: 1 });
+      commit();
+      toast(`تمت إضافة "${s.name}" إلى السلة`);
+    }
+
+    function changeQty(idx, delta) {
+      const item = cart[idx];
+      if (!item) return;
+      const s = getShoe(item.id);
+      if (delta > 0 && s && usedStock(item.id, item.size) >= availableFor(s, item.size)) {
+        return toast(`وصلت للحد المتوفر من المقاس ${item.size || "المحدد"}`);
+      }
+      if (delta < 0 && item.qty <= 1) return;
+      item.qty += delta;
+      commit();
+    }
+
+    function removeFromCart(idx) {
+      const item = cart[idx];
+      if (!item) return;
+      const s = getShoe(item.id);
+      cart.splice(idx, 1);
+      commit();
+      if (s) toast(`تم حذف "${s.name}" من السلة`);
+    }
+
+    function clearCart() {
+      if (cart.length === 0) return;
+      if (confirm("هل تريد إفراغ السلة بالكامل؟")) {
+        cart = [];
+        commit();
+      }
+    }
+
+    /* =========================================================
+       إتمام الطلب (المشتري)
+       ========================================================= */
+    function openCheckout() {
+      if (cart.length === 0) return toast("السلة فارغة، أضف منتجات أولاً");
+      $("#checkoutErr").textContent = "";
+      $("#checkoutTotal").textContent = formatPrice(cartTotal());
+      $("#checkoutModal").classList.remove("hidden");
+      setTimeout(() => $("#cusName").focus(), 50);
+    }
+
+    function closeCheckout() {
+      $("#checkoutModal").classList.add("hidden");
+    }
+
+    function nextOrderId() {
+      const savedCounter = Number(storageGet(ORDER_COUNTER_KEY)) || 0;
+      const highestExisting = orders.reduce((max, o) => Math.max(max, o.id), 0);
+      const next = Math.max(savedCounter, highestExisting) + 1;
+      storageSet(ORDER_COUNTER_KEY, next);
+      return next;
+    }
+
+    function submitOrder(e) {
+      e.preventDefault();
+      const c = {
+        name: $("#cusName").value.trim(),
+        phone: $("#cusPhone").value.trim(),
+        address: $("#cusAddress").value.trim(),
+        notes: $("#cusNotes").value.trim()
+      };
+      if (c.name.length < 2) return ($("#checkoutErr").textContent = "أدخل اسمك الكامل");
+      if (!/^[0-9+\s-]{9,16}$/.test(c.phone)) return ($("#checkoutErr").textContent = "أدخل رقم جوال صحيح");
+      if (c.address.length < 5) return ($("#checkoutErr").textContent = "أدخل العنوان بالتفصيل");
+
+      // نقرأ أحدث نسخة قبل الحفظ، خصوصاً إذا كان المتجر مفتوحاً في تبويب آخر.
+      shoes = loadShoesData();
+      orders = loadOrdersData();
+
+      const requested = {};
+      cart.forEach((i) => {
+        const key = `${i.id}|${i.size}`;
+        requested[key] = (requested[key] || 0) + i.qty;
+      });
+      for (const [key, qty] of Object.entries(requested)) {
+        const [rawId, size] = key.split("|");
+        const shoe = getShoe(Number(rawId));
+        if (!shoe) {
+          pruneCart();
+          renderProducts();
+          commit();
+          return ($("#checkoutErr").textContent = "أحد المنتجات لم يعد موجوداً، راجع السلة ثم حاول مرة أخرى.");
+        }
+        const remaining = availableFor(shoe, size);
+        if (remaining < qty) {
+          pruneCart();
+          renderProducts();
+          commit();
+          $("#checkoutTotal").textContent = formatPrice(cartTotal());
+          return ($("#checkoutErr").textContent = `الكمية المتاحة من "${shoe.name}" في المقاس ${size || "المحدد"} أصبحت ${remaining} فقط.`);
+        }
+      }
+      if (!cart.length) return ($("#checkoutErr").textContent = "السلة فارغة");
+
+      const items = cart.map((i) => {
+        const shoe = getShoe(i.id);
+        return {
+          shoe_id: shoe.id,
+          name: shoe.name,
+          size: i.size,
+          qty: i.qty,
+          price: shoe.price
+        };
+      });
+      const order = {
+        id: nextOrderId(),
+        customer_name: c.name,
+        customer_phone: c.phone,
+        customer_address: c.address,
+        notes: c.notes,
+        items,
+        total: items.reduce((sum, i) => sum + i.price * i.qty, 0),
+        status: "new",
+        created_at: new Date().toISOString()
+      };
+
+      Object.entries(requested).forEach(([key, qty]) => {
+        const [rawId, size] = key.split("|");
+        const shoe = getShoe(Number(rawId));
+        const entry = shoe.sizes.find((e) => e.size === size);
+        if (entry) entry.qty = Math.max(0, entry.qty - qty);
+        else shoe.stock = Math.max(0, shoe.stock - qty);
+        shoe.stock = shoeStock(shoe);
+      });
+      orders.unshift(order);
+      StoreDB.saveShoes(shoes);
+      StoreDB.saveOrders(orders);
+
+      cart = [];
+      syncAllViews();
+      e.target.reset();
+      closeCheckout();
+      closeCart();
+      toast(`تم إرسال طلبك رقم ${order.id} إلى سجل طلبات البائع`, 5000);
+    }
+
+    /* =========================================================
+       تحديث الواجهات من مصدر البيانات الموحّد
+       ========================================================= */
+    function renderBuyerHome() {
+      shoes = StoreDB.getShoes();
+      pruneCart();
+      renderFilters();
+      renderProducts();
+      commit();
+    }
+
+    function syncAllViews() {
+      renderBuyerHome();
+      if (isSellerLoggedIn() && isAdminVisible()) {
+        orders = StoreDB.getOrders();
+        refreshAdminViews();
+      }
+    }
+
+    function loadShoes() {
+      syncAllViews();
+    }
+
+    function loadOrders() {
+      if (!requireSeller()) return;
+      orders = StoreDB.getOrders();
+      if (isAdminVisible()) refreshAdminViews();
+    }
+
+    function loadOwnerData() {
+      if (!requireSeller()) return;
+      shoes = StoreDB.getShoes();
+      orders = StoreDB.getOrders();
+      pruneCart();
+      renderFilters();
+      renderProducts();
+      commit();
+      renderAdmin();
+    }
+
+    /* =========================================================
+       فصل الصلاحيات والتوجيه بين البائع والمشتري
+       ========================================================= */
+    function isAdminPath() {
+      const params = new URLSearchParams(window.location.search);
+      return /\/admin\/?$/.test(window.location.pathname) ||
+        params.has("admin") ||
+        window.location.hash.toLowerCase() === "#admin";
+    }
+
+    function getRequestedRoute() {
+      return isAdminPath() ? ROUTES.ADMIN : ROUTES.STORE;
+    }
+
+    function syncSellerShortcut() {
+      // يظهر زر العودة للوحة البائع فقط عندما يكون المستخدم مصادقاً كـ seller
+      const btn = $("#sellerEntry");
+      if (btn) btn.classList.toggle("hidden", !isSellerLoggedIn());
+    }
+
+    function isAdminVisible() {
+      return !$("#adminView").classList.contains("hidden");
+    }
+
+    function clearAdminDOM() {
+      $("#adminStats").innerHTML = "";
+      $("#adminTabs").innerHTML = "";
+      $("#adminContent").innerHTML = "";
+      $("#adminUser").textContent = "";
+    }
+
+    function requireSeller() {
+      if (isSellerLoggedIn()) return true;
+      clearAdminDOM();
+      $("#adminView").classList.add("hidden");
+      $("#storeView").classList.remove("hidden");
+      syncSellerShortcut();
+      return false;
+    }
+
+    function setRouteUrl(route) {
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.delete("admin");
+        if (route === ROUTES.ADMIN) {
+          url.hash = "#admin";
+        } else if (url.hash.toLowerCase() === "#admin") {
+          url.hash = "";
+        }
+        const nextUrl = url.pathname + url.search + url.hash;
+        if (nextUrl !== window.location.pathname + window.location.search + window.location.hash) {
+          window.history.replaceState({}, "", nextUrl);
+        }
+      } catch (e) {}
+    }
+
+    // حركة ناعمة عند التنقل بين المتجر ولوحة البائع
+    function animateView(el) {
+      if (!el) return;
+      el.classList.remove("view-enter");
+      void el.offsetWidth;
+      el.classList.add("view-enter");
+      el.addEventListener("animationend", () => el.classList.remove("view-enter"), { once: true });
+    }
+
+    function showStore() {
+      $("#adminView").classList.add("hidden");
+      $("#storeView").classList.remove("hidden");
+      document.body.classList.remove("no-scroll");
+      if (!isSellerLoggedIn()) clearAdminDOM();
+      renderBuyerHome();
+      syncSellerShortcut();
+      animateView($("#storeView"));
+    }
+
+    function showAdmin() {
+      if (!requireSeller()) return navigate(ROUTES.STORE, { promptLogin: false });
+      closeCart();
+      closeLogin();
+      $("#storeView").classList.add("hidden");
+      $("#adminView").classList.remove("hidden");
+      $("#adminUser").textContent = storageGet(SESSION_LABEL_KEY) || "مسجّل الدخول بكلمة السر";
+      syncSellerShortcut();
+      animateView($("#adminView"));
+      window.scrollTo({ top: 0, behavior: "smooth" });
+      loadOwnerData();
+    }
+
+    function navigate(route, options = {}) {
+      if (route === ROUTES.ADMIN && !isSellerLoggedIn()) {
+        // منع غير المخوّل من فتح لوحة البائع وتوجيهه إلى المتجر مع نافذة تسجيل البائع عند الطلب
+        setRouteUrl(ROUTES.STORE);
+        showStore();
+        if (options.promptLogin !== false) openLogin();
+        return;
+      }
+      setRouteUrl(route);
+      resolveRoute();
+    }
+
+    function resolveRoute() {
+      const route = getRequestedRoute();
+      const auth = getAuth();
+
+      if (route === ROUTES.ADMIN) {
+        if (auth.role === ROLES.SELLER) {
+          showAdmin();
+        } else {
+          // غير مخوّل: تبقى لوحة البائع مخفية وفارغة ويُعاد التوجيه إلى صفحة المشتري
+          clearAdminDOM();
+          setRouteUrl(ROUTES.STORE);
+          showStore();
+          openLogin();
+        }
+        return;
+      }
+
+      // المسار الافتراضي: صفحة المشتري الرئيسية
+      showStore();
+    }
+
+    function openLogin() {
+      if (isSellerLoggedIn()) return navigate(ROUTES.ADMIN);
+      closeCart();
+      toggleMenu(false);
+      showLoginError("");
+      $("#loginModal").classList.remove("hidden");
+      setTimeout(() => $("#loginPass").focus(), 50);
+    }
+
+    function closeLogin() {
+      const wasOpen = !$("#loginModal").classList.contains("hidden");
+      $("#loginModal").classList.add("hidden");
+      $("#loginPass").value = "";
+      if (wasOpen && !isSellerLoggedIn() && isAdminPath()) {
+        setRouteUrl(ROUTES.STORE);
+      }
+    }
+
+    function showLoginError(msg) {
+      $("#loginErr").textContent = msg;
+    }
+
+    function onLoginSubmit(e) {
+      e.preventDefault();
+      const password = $("#loginPass").value.trim();
+      if (password !== getSellerPassword()) {
+        showLoginError("كلمة السر غير صحيحة");
+        $("#loginPass").select();
+        return;
+      }
+      storageSet(ROLE_KEY, ROLES.SELLER);
+      storageSet(SESSION_KEY, "1");
+      storageSet(SESSION_LABEL_KEY, "مسجّل الدخول بكلمة السر");
+      adminTab = "orders";
+      navigate(ROUTES.ADMIN);
+      toast("مرحباً بك في صفحة البائع");
+    }
+
+    /* ===== الانتقال بين لوحة البائع وصفحة المشتري ===== */
+    function cleanAdminUrl() {
+      setRouteUrl(ROUTES.STORE);
+    }
+
+    function exitAdmin() {
+      // العودة لعرض المتجر كصفحة رئيسية مع إمكانية العودة للوحة لأن الجلسة ما زالت سارية
+      navigate(ROUTES.STORE);
+      window.scrollTo({ top: 0, behavior: "smooth" });
+      toast("تم الانتقال إلى صفحة المتجر — للعودة اضغط «لوحة البائع» بالأسفل", 3500);
+    }
+
+    function logout() {
+      // مسح دور البائع وجلسة الدخول مع إبقاء كلمة السر المحفوظة
+      storageSet(ROLE_KEY, ROLES.BUYER);
+      storageRemove(SESSION_KEY);
+      storageRemove(SESSION_LABEL_KEY);
+      clearAdminDOM();
+      navigate(ROUTES.STORE);
+      window.scrollTo({ top: 0, behavior: "smooth" });
+      toast("تم تسجيل الخروج بنجاح");
+    }
+
+    function openSellerEntry() {
+      if (isSellerLoggedIn()) navigate(ROUTES.ADMIN);
+      else openLogin();
+    }
+
+    /* =========================================================
+       لوحة البائع
+       ========================================================= */
+    function renderAdmin() {
+      if (!requireSeller()) return;
+      renderAdminStats();
+      renderAdminTabs();
+      renderAdminContent();
+    }
+
+    function refreshAdminViews() {
+      renderAdminStats();
+      renderAdminTabs();
+      if (adminTab !== "add" && adminTab !== "password") renderAdminContent();
+    }
+
+    function newOrdersCount() {
+      return orders.length;
+    }
+
+    function renderAdminStats() {
+      const pendingTotal = orders.reduce((sum, o) => sum + o.total, 0);
+      $("#adminStats").innerHTML = `
+        <div class="stat"><strong>${shoes.length}</strong><span>حذاء</span></div>
+        <div class="stat"><strong>${orders.length}</strong><span>طلب بانتظار التأكيد</span></div>
+        <div class="stat"><strong>${formatPrice(pendingTotal)}</strong><span>قيمة الطلبات الحالية</span></div>`;
+    }
+
+    function renderAdminTabs() {
+      const n = newOrdersCount();
+      const tabs = [
+        ["orders", `سجل الطلبات (${orders.length})${n ? `<span class="new-count">${n} جديد</span>` : ""}`],
+        ["add", "إضافة حذاء جديد"],
+        ["shoes", `إدارة الأحذية (${shoes.length})`],
+        ["password", "تغيير كلمة السر"]
+      ];
+      $("#adminTabs").innerHTML = tabs.map(([k, l]) => `
+        <button class="filter-btn ${adminTab === k ? "active" : ""}" data-tab="${k}">${l}</button>
+      `).join("");
+    }
+
+    function renderAdminContent() {
+      const box = $("#adminContent");
+      if (adminTab === "add") {
+        box.innerHTML = shoeFormHTML();
+        renderPreviews();
+        renderSizeBoxes();
+      } else if (adminTab === "shoes") {
+        box.innerHTML = `
+          <section class="panel">
+            <h3>قائمة الأحذية (${shoes.length})</h3>
+            ${adminShoesHTML()}
+          </section>`;
+      } else if (adminTab === "password") {
+        box.innerHTML = passwordHTML();
+      } else {
+        box.innerHTML = ordersHTML();
+      }
+    }
+
+    function shoeFormHTML() {
+      const editing = editingId ? getShoe(editingId) : null;
+      const catOptions = Object.entries(categories)
+        .filter(([k]) => k !== "all")
+        .map(([k, l]) => `<option value="${k}" ${editing && editing.category === k ? "selected" : ""}>${l}</option>`)
+        .join("");
+      return `
+        <section class="panel">
+          <h3>${editing ? "تعديل الحذاء" : "إضافة حذاء جديد"}</h3>
+          <form class="form-grid" id="shoeForm" novalidate>
+            <div class="field full">
+              <label for="fName">اسم الحذاء</label>
+              <input id="fName" name="name" maxlength="120" value="${editing ? esc(editing.name) : ""}">
+            </div>
+            <div class="field">
+              <label for="fCat">الفئة</label>
+              <select id="fCat" name="category">${catOptions}</select>
+            </div>
+            <div class="field">
+              <label for="fPrice">السعر (${CURRENCY})</label>
+              <input id="fPrice" name="price" type="number" min="1" step="1" value="${editing ? editing.price : ""}">
+            </div>
+            <div class="field full">
+              <label>المقاسات والكميات</label>
+              <div class="sizes-boxes" id="sizeBoxes"></div>
+              <div class="size-add-row">
+                <input id="newSizeInput" inputmode="numeric" dir="ltr" placeholder="رقم المقاس مثال: 39">
+                <button type="button" class="mini-btn" data-admin-action="add-size">إضافة مربع مقاس</button>
+              </div>
+            </div>
+            <div class="field full">
+              <label for="fDesc">الوصف</label>
+              <textarea id="fDesc" name="description" rows="3">${editing ? esc(editing.description) : ""}</textarea>
+            </div>
+            <div class="field full">
+              <label for="fImages">صور الحذاء (يمكن اختيار أكثر من صورة، الحد ${MAX_IMAGES})</label>
+              <input id="fImages" type="file" accept="image/*" multiple>
+              <div class="img-previews" id="imgPreviews"></div>
+            </div>
+            <div class="full actions-row">
+              <button type="submit" class="btn btn-primary btn-sm" id="saveBtn">${editing ? "حفظ التعديلات" : "إضافة الحذاء"}</button>
+              ${editing ? '<button type="button" class="btn btn-light btn-sm" data-admin-action="cancel-edit">إلغاء التعديل</button>' : ""}
+            </div>
+            <p class="err full" id="formErr"></p>
+          </form>
+        </section>`;
+    }
+
+    function renderPreviews() {
+      const box = $("#imgPreviews");
+      if (!box) return;
+      const kept = keptImages.map((url, i) => `
+        <div class="prev">
+          <img src="${esc(url)}" alt="">
+          <button type="button" class="prev-remove" data-admin-action="remove-kept" data-index="${i}" aria-label="حذف الصورة">✕</button>
+        </div>`);
+      const fresh = newFiles.map((f, i) => `
+        <div class="prev">
+          <img src="${URL.createObjectURL(f)}" alt="">
+          <button type="button" class="prev-remove" data-admin-action="remove-new" data-index="${i}" aria-label="حذف الصورة">✕</button>
+        </div>`);
+      box.innerHTML = kept.concat(fresh).join("") || '<p class="hint">لم تُضَف صور بعد</p>';
+    }
+
+    function renderSizeBoxes() {
+      const box = $("#sizeBoxes");
+      if (!box) return;
+      box.innerHTML = sizeDraft.map((e, i) => `
+        <div class="size-box">
+          <span class="size-num">${esc(e.size)}</span>
+          <label class="size-qty-label" for="sizeQty${i}">الكمية</label>
+          <input class="size-qty" id="sizeQty${i}" type="number" min="0" step="1"
+                 value="${e.qty}" data-size-index="${i}" aria-label="كمية المقاس ${esc(e.size)}">
+          <button type="button" class="size-remove" data-admin-action="remove-size" data-index="${i}"
+                  aria-label="حذف مربع المقاس ${esc(e.size)}">✕</button>
+        </div>`).join("") || '<p class="hint">لم تُضَف مقاسات بعد — أضف أول مقاس من الأسفل</p>';
+    }
+
+    function adminShoesHTML() {
+      if (!shoes.length) return `<p class="empty-note">لا توجد أحذية بعد</p>`;
+      return shoes.map((s) => `
+        <div class="table-row">
+          <img src="${esc(imageOf(s))}" alt="">
+          <div>
+            <strong>${esc(s.name)}</strong>
+            <div class="ci-cat">${categories[s.category] || ""} · ${formatPrice(s.price)} · الإجمالي المتوفر: ${shoeStock(s)}</div>
+            <div class="ci-cat">${s.sizes.length
+              ? "المقاسات: " + esc(s.sizes.map((e) => `${e.size} (${e.qty})`).join("، "))
+              : "بدون مقاسات"}</div>
+          </div>
+          <div class="row-actions">
+            <button class="mini-btn" data-admin-action="edit" data-id="${s.id}">تعديل</button>
+            <button class="mini-btn del" data-admin-action="delete" data-id="${s.id}">حذف</button>
+          </div>
+        </div>`).join("");
+    }
+
+    function orderCardHTML(o) {
+      const items = o.items.map((i) =>
+        `${esc(i.name)}${i.size ? ` (مقاس ${esc(i.size)})` : ""} × ${i.qty} · ${formatPrice(Number(i.price) * Number(i.qty))}`
+      ).join("<br>");
+      return `
+        <div class="order-card is-new">
+          <div class="order-top">
+            <strong>طلب #${o.id}</strong>
+            <span class="ci-cat">${new Date(o.created_at).toLocaleString("ar-SA")}</span>
+          </div>
+          <div class="order-info">
+            <div><b>الزبون:</b> ${esc(o.customer_name)}</div>
+            <div><b>الهاتف:</b> <a href="tel:${esc(o.customer_phone)}" dir="ltr">${esc(o.customer_phone)}</a></div>
+            <div><b>العنوان:</b> ${esc(o.customer_address)}</div>
+            ${o.notes ? `<div><b>ملاحظات:</b> ${esc(o.notes)}</div>` : ""}
+          </div>
+          <div class="order-items">${items}</div>
+          <div class="order-top">
+            <span class="price">${formatPrice(o.total)}</span>
+            <button type="button" class="btn btn-primary btn-sm" data-admin-action="confirm-order" data-id="${o.id}">تأكيد الطلب وحذفه</button>
+          </div>
+        </div>`;
+    }
+
+    function ordersHTML() {
+      const cards = orders.map(orderCardHTML).join("");
+      return `
+        <section class="panel">
+          <div class="order-top">
+            <h3 style="margin-bottom: 0;">سجل الطلبات (${orders.length})</h3>
+            <button type="button" class="mini-btn" data-admin-action="refresh-orders">تحديث الطلبات</button>
+          </div>
+          <p class="ci-cat" style="margin-bottom: 12px;">الطلبات الأحدث تظهر أولاً. عند تأكيد أي طلب سيُحذف من السجل حتى لا تتراكم الطلبات.</p>
+          ${cards || '<p class="empty-note">لا توجد طلبات بانتظار التأكيد</p>'}
+        </section>`;
+    }
+
+    function passwordHTML() {
+      return `
+        <section class="panel">
+          <h3>تغيير كلمة السر</h3>
+          <p class="hint" style="margin-bottom: 16px;">كلمة السر الحالية هي المحفوظة في هذا المتصفح. بعد تغييرها ستستعمل الكلمة الجديدة في كل دخول لاحق، حتى بعد تسجيل الخروج.</p>
+          <form class="form-grid" id="passwordForm" novalidate>
+            <div class="field full">
+              <label for="currentPassword">كلمة السر الحالية</label>
+              <input id="currentPassword" name="currentPassword" type="password" dir="ltr" autocomplete="current-password">
+            </div>
+            <div class="field">
+              <label for="newPassword">كلمة السر الجديدة</label>
+              <input id="newPassword" name="newPassword" type="password" dir="ltr" autocomplete="new-password">
+            </div>
+            <div class="field">
+              <label for="confirmPassword">تأكيد كلمة السر الجديدة</label>
+              <input id="confirmPassword" name="confirmPassword" type="password" dir="ltr" autocomplete="new-password">
+            </div>
+            <div class="full actions-row">
+              <button type="submit" class="btn btn-primary btn-sm">حفظ كلمة السر الجديدة</button>
+            </div>
+            <p class="err full" id="passwordErr"></p>
+          </form>
+        </section>`;
+    }
+
+    function changePassword(form) {
+      if (!requireSeller()) return;
+      const fd = new FormData(form);
+      const current = String(fd.get("currentPassword") || "").trim();
+      const next = String(fd.get("newPassword") || "").trim();
+      const confirmation = String(fd.get("confirmPassword") || "").trim();
+      const err = $("#passwordErr");
+
+      if (current !== getSellerPassword()) {
+        err.textContent = "كلمة السر الحالية غير صحيحة";
+        return;
+      }
+      if (next.length < 4) {
+        err.textContent = "اجعل كلمة السر الجديدة 4 خانات على الأقل";
+        return;
+      }
+      if (next !== confirmation) {
+        err.textContent = "كلمة السر الجديدة وتأكيدها غير متطابقين";
+        return;
+      }
+
+      storageSet(PASSWORD_KEY, next);
+      form.reset();
+      err.textContent = "";
+      toast("تم حفظ كلمة السر الجديدة. استعملها عند الدخول مرة أخرى", 5000);
+    }
+
+    function showFormErr(msg) {
+      const el = $("#formErr");
+      if (el) el.textContent = msg;
+    }
+
+    function resetForm() {
+      editingId = null;
+      keptImages = [];
+      newFiles = [];
+      removedImages = [];
+      sizeDraft = [];
+    }
+
+    function startEdit(id) {
+      const s = getShoe(id);
+      if (!s) return;
+      editingId = id;
+      sizeDraft = s.sizes.map((e) => ({ size: e.size, qty: e.qty }));
+      keptImages = [...s.images];
+      newFiles = [];
+      removedImages = [];
+      adminTab = "add";
+      renderAdmin();
+      const form = $("#shoeForm");
+      if (form) form.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+
+    function setSaving(flag) {
+      saving = flag;
+      const btn = $("#saveBtn");
+      if (btn) {
+        btn.disabled = flag;
+        btn.textContent = flag ? "جارٍ الحفظ..." : (editingId ? "حفظ التعديلات" : "إضافة الحذاء");
+      }
+    }
+
+    // نضغط الصورة ونحوّلها إلى نص صغير يمكن حفظه مع بيانات الحذاء في التخزين الموحد.
+    function imageFileToDataUrl(file, maxSide = 600) {
+      return new Promise((resolve, reject) => {
+        const url = URL.createObjectURL(file);
+        const img = new Image();
+        img.onload = () => {
+          const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+          const canvas = document.createElement("canvas");
+          canvas.width = Math.max(1, Math.round(img.width * scale));
+          canvas.height = Math.max(1, Math.round(img.height * scale));
+          canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+          URL.revokeObjectURL(url);
+          resolve(canvas.toDataURL("image/jpeg", 0.72));
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(url);
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result));
+          reader.onerror = () => reject(new Error("تعذّرت قراءة إحدى الصور"));
+          reader.readAsDataURL(file);
+        };
+        img.src = url;
+      });
+    }
+
+    function syncSizeDraftFromDOM() {
+      document.querySelectorAll(".size-qty").forEach((input) => {
+        const i = Number(input.dataset.sizeIndex);
+        if (sizeDraft[i]) sizeDraft[i].qty = Math.max(0, parseInt(input.value, 10) || 0);
+      });
+      const pendingSize = String($("#newSizeInput")?.value || "").trim();
+      if (/^\d{1,3}$/.test(pendingSize) && !sizeDraft.some((e) => e.size === pendingSize)) {
+        sizeDraft.push({ size: pendingSize, qty: 1 });
+        $("#newSizeInput").value = "";
+      }
+    }
+
+    async function saveShoe(form) {
+      if (!requireSeller() || saving) return;
+      showFormErr("");
+      syncSizeDraftFromDOM();
+
+      const fd = new FormData(form);
+      const name = String(fd.get("name") || "").trim();
+      const category = String(fd.get("category") || "");
+      const price = Number(fd.get("price"));
+      const sizes = sizeDraft.map((e) => ({ size: e.size, qty: Math.max(0, parseInt(e.qty, 10) || 0) }));
+      const stock = sizes.reduce((sum, e) => sum + e.qty, 0);
+      const description = String(fd.get("description") || "").trim();
+
+      if (name.length < 2) return showFormErr("أدخل اسم الحذاء");
+      if (!categories[category] || category === "all") return showFormErr("اختر فئة صحيحة");
+      if (!(price > 0)) return showFormErr("أدخل سعراً صحيحاً");
+      if (!sizes.length) return showFormErr("أضف مقاسًا واحدًا على الأقل مع كميته");
+
+      const total = keptImages.length + newFiles.length;
+      if (total === 0) return showFormErr("أضف صورة واحدة على الأقل");
+      if (total > MAX_IMAGES) return showFormErr(`الحد الأقصى ${MAX_IMAGES} صور`);
+
+      setSaving(true);
+      try {
+        const uploaded = [];
+        for (const file of newFiles) uploaded.push(await imageFileToDataUrl(file));
+
+        const currentList = StoreDB.getShoes();
+        const row = normalizeShoe({
+          id: editingId || currentList.reduce((max, s) => Math.max(max, s.id), 0) + 1,
+          name, category, price, stock, sizes, description,
+          images: [...keptImages, ...uploaded]
+        });
+        const nextList = [...currentList];
+        const index = nextList.findIndex((s) => s.id === row.id);
+        if (index >= 0) nextList[index] = row;
+        else nextList.unshift(row); // العنصر الجديد يظهر أولاً في الصفحة الرئيسية للمشتري
+
+        if (!StoreDB.saveShoes(nextList)) {
+          throw new Error("مساحة التخزين في المتصفح ممتلئة، جرّب صوراً أصغر أو أقل");
+        }
+
+        const wasEditing = !!editingId;
+        resetForm();
+        activeCategory = "all"; // إظهار جميع الفئات حتى يظهر المنتج الجديد فوراً في الرئيسية للمشتري
+        adminTab = "shoes";
+        syncAllViews();
+        renderAdmin();
+        toast(wasEditing ? "تم حفظ تعديلات الحذاء" : "تم نشر الحذاء وظهوره في صفحة المشتري الرئيسية");
+      } catch (err) {
+        showFormErr("تعذّر الحفظ: " + friendly(err));
+      } finally {
+        setSaving(false);
+      }
+    }
+
+    function deleteShoe(id) {
+      if (!requireSeller()) return;
+      const currentList = StoreDB.getShoes();
+      const s = currentList.find((item) => item.id === id);
+      if (!s) return;
+      if (!confirm(`هل تريد حذف "${s.name}" نهائياً؟`)) return;
+      const nextList = currentList.filter((item) => item.id !== id);
+      if (!StoreDB.saveShoes(nextList)) return toast("تعذّر الحذف من التخزين");
+      cart = cart.filter((item) => item.id !== id);
+      if (editingId === id) resetForm();
+      syncAllViews();
+      renderAdmin();
+      toast("تم حذف الحذاء");
+    }
+
+    function confirmAndDeleteOrder(id) {
+      if (!requireSeller()) return;
+      const currentOrders = StoreDB.getOrders();
+      const order = currentOrders.find((o) => o.id === id);
+      if (!order) return renderAdmin();
+      const ok = confirm(`تأكيد الطلب رقم ${order.id} للزبون ${order.customer_name}؟\nسيُحذف الطلب من السجل مباشرة بعد التأكيد.`);
+      if (!ok) return;
+      const nextOrders = currentOrders.filter((o) => o.id !== id);
+      StoreDB.saveOrders(nextOrders);
+      renderAdmin();
+      toast(`تم تأكيد الطلب رقم ${id} وحذفه من السجل`, 4000);
+    }
+
+    function onAdminClick(e) {
+      if (!requireSeller()) return;
+      const tab = e.target.closest("[data-tab]");
+      if (tab) {
+        adminTab = tab.dataset.tab;
+        if (adminTab === "orders") orders = StoreDB.getOrders();
+        if (adminTab === "shoes") shoes = StoreDB.getShoes();
+        renderAdmin();
+        return;
+      }
+      const btn = e.target.closest("[data-admin-action]");
+      if (!btn) return;
+      const id = Number(btn.dataset.id);
+      const idx = Number(btn.dataset.index);
+      switch (btn.dataset.adminAction) {
+        case "refresh-orders":
+          loadOrders();
+          toast("تم تحديث سجل الطلبات");
+          break;
+        case "confirm-order":
+          confirmAndDeleteOrder(id);
+          break;
+        case "edit":
+          startEdit(id);
+          break;
+        case "cancel-edit":
+          resetForm();
+          renderAdmin();
+          break;
+        case "delete":
+          deleteShoe(id);
+          break;
+        case "remove-kept":
+          removedImages.push(keptImages[idx]);
+          keptImages.splice(idx, 1);
+          renderPreviews();
+          break;
+        case "remove-new":
+          newFiles.splice(idx, 1);
+          renderPreviews();
+          break;
+        case "add-size": {
+          const input = $("#newSizeInput");
+          const value = String(input ? input.value : "").trim();
+          if (!/^\d{1,3}$/.test(value)) return showFormErr("اكتب رقم مقاس صحيح، مثال: 39");
+          if (sizeDraft.some((e) => e.size === value)) return showFormErr("هذا المقاس مضاف مسبقًا");
+          sizeDraft.push({ size: value, qty: 1 });
+          input.value = "";
+          showFormErr("");
+          renderSizeBoxes();
+          break;
+        }
+        case "remove-size":
+          sizeDraft.splice(idx, 1);
+          renderSizeBoxes();
+          break;
+      }
+    }
+
+    function onAdminSubmit(e) {
+      if (!requireSeller()) { e.preventDefault(); return; }
+      if (e.target.id === "shoeForm") {
+        e.preventDefault();
+        saveShoe(e.target);
+      } else if (e.target.id === "passwordForm") {
+        e.preventDefault();
+        changePassword(e.target);
+      }
+    }
+
+    function onAdminChange(e) {
+      if (!requireSeller()) return;
+      if (e.target.matches(".size-qty")) {
+        const i = Number(e.target.dataset.sizeIndex);
+        if (sizeDraft[i]) sizeDraft[i].qty = Math.max(0, parseInt(e.target.value, 10) || 0);
+        return;
+      }
+      if (e.target.id === "fImages") {
+        const picked = Array.from(e.target.files || []);
+        e.target.value = "";
+        const room = Math.max(0, MAX_IMAGES - keptImages.length - newFiles.length);
+        if (picked.length > room) {
+          showFormErr(`يمكنك إضافة ${room} صور فقط (الحد الأقصى ${MAX_IMAGES})`);
+        }
+        newFiles = newFiles.concat(picked.slice(0, room));
+        renderPreviews();
+        return;
+      }
+    }
+
+    /* =========================================================
+       السلة الجانبية والقائمة
+       ========================================================= */
+    function openCart() {
+      cartEl.classList.add("open");
+      overlayEl.classList.add("show");
+      cartEl.setAttribute("aria-hidden", "false");
+      document.body.classList.add("no-scroll");
+    }
+
+    function closeCart() {
+      cartEl.classList.remove("open");
+      overlayEl.classList.remove("show");
+      cartEl.setAttribute("aria-hidden", "true");
+      document.body.classList.remove("no-scroll");
+    }
+
+    function toggleMenu(force) {
+      const open = typeof force === "boolean" ? force : !navEl.classList.contains("open");
+      navEl.classList.toggle("open", open);
+      menuBtn.setAttribute("aria-expanded", String(open));
+    }
+
+    /* =========================================================
+       الأحداث
+       ========================================================= */
+    function bindEvents() {
+      filtersEl.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-cat]");
+        if (!btn) return;
+        activeCategory = btn.dataset.cat;
+        renderFilters();
+        renderProducts();
+      });
+
+      gridEl.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-add]");
+        if (btn) addToCart(Number(btn.dataset.add));
+      });
+
+      cartItemsEl.addEventListener("click", (e) => {
+        const btn = e.target.closest("button");
+        if (!btn) return;
+        if (btn.dataset.inc !== undefined) changeQty(Number(btn.dataset.inc), 1);
+        else if (btn.dataset.dec !== undefined) changeQty(Number(btn.dataset.dec), -1);
+        else if (btn.dataset.remove !== undefined) removeFromCart(Number(btn.dataset.remove));
+        else if (btn.hasAttribute("data-close-shop")) {
+          closeCart();
+          document.getElementById("products").scrollIntoView();
+        }
+      });
+
+      // استبدال الصور المعطوبة بصورة بديلة
+      document.addEventListener("error", (e) => {
+        if (e.target.tagName === "IMG" && e.target.src !== FALLBACK_IMG) {
+          e.target.src = FALLBACK_IMG;
+        }
+      }, true);
+
+      $("#cartBtn").addEventListener("click", openCart);
+      $("#closeCart").addEventListener("click", closeCart);
+      overlayEl.addEventListener("click", closeCart);
+      $("#clearCart").addEventListener("click", clearCart);
+      checkoutBtn.addEventListener("click", openCheckout);
+
+      $("#checkoutForm").addEventListener("submit", submitOrder);
+      $("#checkoutCancel").addEventListener("click", closeCheckout);
+      $("#checkoutModal").addEventListener("click", (e) => {
+        if (e.target.id === "checkoutModal") closeCheckout();
+      });
+
+      menuBtn.addEventListener("click", () => toggleMenu());
+      navEl.addEventListener("click", (e) => {
+        if (e.target.tagName === "A") toggleMenu(false);
+      });
+
+      $("#contactForm").addEventListener("submit", (e) => {
+        e.preventDefault();
+        const messages = readJSON(MESSAGES_KEY, []);
+        messages.unshift({
+          name: $("#cName").value.trim(),
+          phone: $("#cPhone").value.trim(),
+          message: $("#cMsg").value.trim(),
+          created_at: new Date().toISOString()
+        });
+        writeJSON(MESSAGES_KEY, messages);
+        e.target.reset();
+        toast("تم إرسال رسالتك بنجاح");
+      });
+
+      // الشعار في واجهة المتجر مخصص للمشتري فقط (يصعد لأعلى الصفحة)
+      $("#logoLink").addEventListener("click", () => {
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      });
+
+      // الزاوية السفلية اليسرى من الفوتر: مدخل البائع الخاص
+      $("#sellerCorner").addEventListener("click", (e) => {
+        e.preventDefault();
+        openSellerEntry();
+      });
+
+      document.querySelectorAll("[data-seller-entry]").forEach((el) => {
+        el.addEventListener("click", (e) => {
+          e.preventDefault();
+          openSellerEntry();
+        });
+      });
+
+      // منع الضغط على Enter في خانة المقاس من إرسال النموذج، وإضافة المربع فوراً
+      $("#adminView").addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && e.target && e.target.id === "newSizeInput") {
+          e.preventDefault();
+          const addBtn = $('[data-admin-action="add-size"]');
+          if (addBtn) addBtn.click();
+        }
+      });
+
+      // حارس التوجيه عند تغيّر المسار أو الرجوع بزر المتصفح
+      window.addEventListener("hashchange", resolveRoute);
+      window.addEventListener("popstate", resolveRoute);
+      document.addEventListener("keydown", (e) => {
+        if (e.altKey && e.shiftKey && e.code === "KeyS" && !isAdminVisible()) {
+          e.preventDefault();
+          openSellerEntry();
+        }
+        if (e.key === "Escape") {
+          closeCart();
+          toggleMenu(false);
+          closeLogin();
+          closeCheckout();
+        }
+      });
+
+      $("#loginForm").addEventListener("submit", onLoginSubmit);
+      $("#loginCancel").addEventListener("click", closeLogin);
+      $("#loginModal").addEventListener("click", (e) => {
+        if (e.target.id === "loginModal") closeLogin();
+      });
+
+      const admin = $("#adminView");
+      admin.addEventListener("click", onAdminClick);
+      admin.addEventListener("submit", onAdminSubmit);
+      admin.addEventListener("change", onAdminChange);
+      $("#closeAdminBtn").addEventListener("click", exitAdmin);
+      $("#logoutBtn").addEventListener("click", logout);
+    }
+
+    /* =========================================================
+       التهيئة
+       ========================================================= */
+    function init() {
+      $("#year").textContent = new Date().getFullYear();
+      bindEvents();
+      renderBuyerHome();
+
+      // مزامنة تلقائية بين التبويبات عند تغيير الأحذية أو الطلبات أو حالة الجلسة
+      window.addEventListener("storage", (e) => {
+        if (e.key === ORDERS_KEY) {
+          orders = StoreDB.getOrders();
+          if (isSellerLoggedIn() && isAdminVisible()) refreshAdminViews();
+        }
+        if (e.key === SHOES_KEY) syncAllViews();
+        if (e.key === SESSION_KEY || e.key === ROLE_KEY) resolveRoute();
+      });
+
+      resolveRoute();
+    }
+
+    init();
+  </script>
+</body>
+</html>
